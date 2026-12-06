@@ -1,0 +1,21 @@
+services:
+  saltfish-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: saltfish-web:latest
+    container_name: saltfish-web
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "${SALTFISH_PORT:-8765}:8765"
+    environment:
+      TZ: Asia/Shanghai
+      SALTFISH_CHROME_BIN: /usr/bin/chromium
+      SALTFISH_HEADLESS: "1"
+      NO_PROXY: localhost,127.0.0.1,.goofish.com,.taobao.com,.alicdn.com,qyapi.weixin.qq.com
+      no_proxy: localhost,127.0.0.1,.goofish.com,.taobao.com,.alicdn.com,qyapi.weixin.qq.com
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml
+      - ./watchlist.yaml:/app/watchlist.yaml

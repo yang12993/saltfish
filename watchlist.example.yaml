@@ -1,0 +1,83 @@
+# Saltfish 闲鱼好物监控清单（通用示例）
+# 使用前请先复制为 watchlist.yaml（该文件已加入 .gitignore，仅保存在本机）：
+#   Windows PowerShell: Copy-Item watchlist.example.yaml watchlist.yaml
+#   Linux / macOS:      cp watchlist.example.yaml watchlist.yaml
+# 之后可直接编辑 watchlist.yaml，或在 Web 管理端（/admin/tasks）/ Antigravity 对话中增删改任务。
+
+tasks:
+  - id: sony-a6400-personal
+    name: "索尼 A6400 个人一手微单（≤3500，无拆修/非商家）"
+    enabled: true
+    keyword: "索尼 a6400"
+    min_price: 2200
+    max_price: 3500
+    personal_only: true
+    free_shipping: false
+    new_publish_option: "最新"
+    region: ""
+    decision_mode: "ai"
+    keyword_rules: []
+    account_strategy: ""
+    account_state_file: ""
+    must_include_any:
+      - "a6400"
+      - "alpha 6400"
+    must_include_all: []
+    exclude_words:
+      - "拆修"
+      - "维修"
+      - "进水"
+      - "发霉"
+      - "坏机"
+      - "定金"
+      - "租赁"
+      - "租机"
+      - "求购"
+      - "回收"
+      - "仅机身壳"
+      - "空盒"
+      - "相机包"
+      - "兔笼"
+    exclude_seller_tags:
+      - "商家"
+      - "严选"
+    cities: []
+    max_pages: 1
+    ai_criteria: |
+      1. 【机型与成色】必须是索尼 A6400 相机（区分单机身与套机镜头说明），重点看实拍图判断机身磕碰、传感器/CMOS 清洁度及快门次数说明。
+      2. 【功能与原装】必须无拆修、无进水发霉、屏幕翻折与热靴正常；排除仅配件、租机或高价引流定金贴。
+      3. 【个人闲置判断】优先真实个人一手卖家（高信用、历史售卖记录生活化、无差评）；批量倒腾多台相机的职业器材商一律淘汰并拉黑。
+      4. 【性价比校验】结合 30 天行情中位数对比，标明是否为单机身还是带套头价格，确认无隐藏加价。
+
+  - id: mechanical-keyboard-example
+    name: "客制化/量产机械键盘捡漏示例（keyword 自动初筛模式）"
+    enabled: false
+    keyword: "机械键盘"
+    min_price: 150
+    max_price: 450
+    personal_only: true
+    free_shipping: true
+    new_publish_option: "最新"
+    region: ""
+    decision_mode: "keyword"
+    keyword_rules:
+      - "热插拔"
+      - "铝坨坨"
+      - "箱说全"
+    account_strategy: ""
+    account_state_file: ""
+    must_include_any: []
+    must_include_all: []
+    exclude_words:
+      - "损坏"
+      - "坏轴"
+      - "进水"
+      - "键帽"
+      - "轴体"
+      - "求购"
+      - "回收"
+    exclude_seller_tags:
+      - "商家"
+    cities: []
+    max_pages: 1
+    ai_criteria: ""

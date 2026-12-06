@@ -1,0 +1,330 @@
+"""User portal deals endpoints (recommended items, scripts, follow-up workflow, safe image serving)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from saltfish.config import AppConfig, load_config, load_watchlist
+from saltfish.db import Database, VALID_FOLLOWUP_STATUSES
+from saltfish.notifier import clean_desktop_link, convert_goofish_link
+from saltfish.web.auth import require_auth
+from saltfish.web.scan_runner import ScanAlreadyRunningError, ScanRunner
+
+router = APIRouter(prefix="/api", tags=["deals"], dependencies=[Depends(require_auth)])
+
+_RECOMMENDED_STATUSES = ["notified", "approved"]
+
+
+def _runtime(request: Request) -> tuple[Path, AppConfig, Database]:
+    root_dir: Path = request.app.state.root_dir
+    app_config = load_config(root_dir / "config.yaml", root_dir=root_dir)
+    db = Database(app_config.storage.db_path)
+    return root_dir, app_config, db
+
+
+def _to_image_urls(local_images: list[str], candidates_dir: Path) -> list[str]:
+    base = candidates_dir.resolve()
+    urls: list[str] = []
+    seen: set[str] = set()
+    for raw in local_images or []:
+        if not raw:
+            continue
+        raw_str = str(raw).strip()
+        candidate_paths: list[Path] = []
+        p = Path(raw_str)
+        if p.is_absolute():
+            candidate_paths.append(p)
+        else:
+            candidate_paths.append(base / p)
+
+        # Cross-OS fallback (e.g., Windows host paths read inside Linux container)
+        norm = raw_str.replace("\\", "/")
+        lower = norm.lower()
+        marker = "/candidates/"
+        idx = lower.rfind(marker)
+        if idx != -1:
+            tail = norm[idx + len(marker) :].lstrip("/")
+            if tail:
+                candidate_paths.append(base / tail)
+
+        for cand in candidate_paths:
+            try:
+                resolved = cand.resolve()
+                if resolved.is_file() and resolved.is_relative_to(base):
+                    rel = resolved.relative_to(base).as_posix()
+                    url = f"/api/images/{quote(rel, safe='/')}"
+                    if url not in seen:
+                        seen.add(url)
+                        urls.append(url)
+                    break
+            except Exception:
+                continue
+    return urls
+
+
+def _enrich_deal(row: dict[str, Any], candidates_dir: Path, *, include_heavy: bool = False) -> dict[str, Any]:
+    item_url = str(row.get("item_url") or "")
+    seller_profile = row.get("seller_profile") or {}
+    market = row.get("market") or {}
+    detail = row.get("detail") or {}
+
+    image_urls = _to_image_urls(row.get("local_images") or [], candidates_dir)
+    out: dict[str, Any] = {
+        "item_id": row.get("item_id", ""),
+        "task_id": row.get("task_id", ""),
+        "title": row.get("title", ""),
+        "price": row.get("price"),
+        "price_raw": row.get("price_raw", ""),
+        "city": row.get("city", ""),
+        "seller_id": row.get("seller_id", ""),
+        "seller_nick": row.get("seller_nick", ""),
+        "seller_tags": row.get("seller_tags") or [],
+        "item_url": item_url,
+        "desktop_url": clean_desktop_link(item_url),
+        "mobile_url": convert_goofish_link(item_url),
+        "cover_url": row.get("cover_url", ""),
+        "image_urls": image_urls,
+        "status": row.get("status", ""),
+        "filter_reason": row.get("filter_reason", ""),
+        "agent_reason": row.get("agent_reason", ""),
+        "agent_score": row.get("agent_score"),
+        "inquiry_script": row.get("inquiry_script", ""),
+        "bargain_script": row.get("bargain_script", ""),
+        "followup_status": row.get("followup_status") or "to_contact",
+        "user_note": row.get("user_note", ""),
+        "first_seen_at": row.get("first_seen_at", ""),
+        "last_seen_at": row.get("last_seen_at", ""),
+        "notified_at": row.get("notified_at", ""),
+        "market_summary": {
+            "baseline_median": market.get("baseline_median"),
+            "diff_vs_median_pct": market.get("diff_vs_median_pct"),
+            "position_label": market.get("position_label", ""),
+            "current": market.get("current") or {},
+            "history": market.get("history") or {},
+        },
+        "seller_summary": {
+            "head": seller_profile.get("head") or {},
+            "reputation": seller_profile.get("reputation") or {},
+            "items": (seller_profile.get("items") or [])[: (12 if include_heavy else 4)],
+            "ratings": (seller_profile.get("ratings") or [])[: (10 if include_heavy else 0)],
+        },
+    }
+    if include_heavy:
+        out["detail"] = {
+            "desc": detail.get("desc", ""),
+            "publish_time": detail.get("publish_time", ""),
+            "want_count": detail.get("want_count", 0),
+            "image_urls": detail.get("image_urls") or [],
+        }
+    return out
+
+
+class FollowupPatch(BaseModel):
+    followup_status: str | None = None
+    user_note: str | None = None
+
+
+class BlacklistSellerPayload(BaseModel):
+    reason: str = "前端标记异常或职业商家"
+    dismiss_items: bool = True
+
+
+class ManualMarkPayload(BaseModel):
+    decision: str
+    reason: str
+    score: int | None = None
+
+
+@router.get("/deals")
+def list_deals(
+    request: Request,
+    status_filter: str = Query("recommended", alias="status"),
+    task_id: str | None = None,
+    followup_status: str | None = None,
+    q: str = "",
+    sort: str = "latest",
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    root_dir, app_config, db = _runtime(request)
+    if status_filter == "recommended":
+        statuses: list[str] | None = list(_RECOMMENDED_STATUSES)
+    elif status_filter == "all":
+        statuses = None
+    else:
+        statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
+
+    rows, total = db.list_items(
+        statuses=statuses,
+        task_id=task_id or None,
+        followup_status=followup_status or None,
+        search=q,
+        sort_by=sort if sort in ("latest", "score") else "latest",
+        limit=limit,
+        offset=offset,
+    )
+    items = [_enrich_deal(r, app_config.storage.candidates_dir, include_heavy=False) for r in rows]
+
+    try:
+        tasks = [
+            {"id": t.id, "name": t.name, "keyword": t.keyword, "enabled": t.enabled}
+            for t in load_watchlist(root_dir / "watchlist.yaml")
+        ]
+    except Exception:
+        tasks = []
+
+    return {
+        "items": items,
+        "total": total,
+        "counts": db.get_deal_counts(task_id=task_id or None),
+        "tasks": tasks,
+        "followup_statuses": list(VALID_FOLLOWUP_STATUSES),
+    }
+
+
+@router.get("/deals/{item_id}")
+def get_deal(item_id: str, request: Request, task_id: str | None = None) -> dict[str, Any]:
+    _, app_config, db = _runtime(request)
+    row = db.get_item(item_id, task_id=task_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该商品记录。")
+    deal = _enrich_deal(row, app_config.storage.candidates_dir, include_heavy=True)
+    blacklisted, bl_reason = db.is_blacklisted(
+        item_id=row.get("item_id"),
+        seller_id=row.get("seller_id"),
+        seller_nick=row.get("seller_nick"),
+    )
+    deal["is_blacklisted"] = blacklisted
+    deal["blacklist_reason"] = bl_reason
+    return deal
+
+
+@router.patch("/deals/{item_id}/followup")
+def patch_followup(
+    item_id: str,
+    payload: FollowupPatch,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    _, _, db = _runtime(request)
+    try:
+        updated = db.update_followup(
+            item_id,
+            followup_status=payload.followup_status,
+            user_note=payload.user_note,
+            task_id=task_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if updated == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品或无需更新。")
+    row = db.get_item(item_id, task_id=task_id)
+    return {
+        "ok": True,
+        "followup_status": row["followup_status"] if row else payload.followup_status,
+        "user_note": row["user_note"] if row else payload.user_note,
+    }
+
+
+@router.post("/deals/{item_id}/blacklist-seller")
+def blacklist_deal_seller(
+    item_id: str,
+    payload: BlacklistSellerPayload,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    _, _, db = _runtime(request)
+    row = db.get_item(item_id, task_id=task_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
+
+    seller_id = str(row.get("seller_id") or "").strip()
+    seller_nick = str(row.get("seller_nick") or "").strip()
+    target_val = seller_id or seller_nick
+    if not target_val:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该商品缺少卖家 ID 与昵称，请按商品 ID 手动拉黑。",
+        )
+
+    db.add_blacklist("seller", target_val, reason=payload.reason or "手动拉黑卖家")
+    dismissed_count = 0
+    if payload.dismiss_items:
+        dismissed_count = db.dismiss_items_by_seller(seller_id=seller_id, seller_nick=seller_nick)
+    return {
+        "ok": True,
+        "blacklisted_value": target_val,
+        "dismissed_count": dismissed_count,
+    }
+
+
+@router.post("/deals/{item_id}/mark")
+def mark_deal(
+    item_id: str,
+    payload: ManualMarkPayload,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    _, _, db = _runtime(request)
+    try:
+        updated = db.mark_decision(
+            item_id,
+            payload.decision,
+            payload.reason,
+            score=payload.score,
+            task_id=task_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if updated == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
+    return {"ok": True, "updated": updated}
+
+
+@router.post("/deals/{item_id}/check-availability")
+def check_deal_availability(
+    item_id: str,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    _, _, db = _runtime(request)
+    row = db.get_item(item_id, task_id=task_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
+
+    runner: ScanRunner = request.app.state.scan_runner
+    target_url = str(row.get("item_url") or f"https://www.goofish.com/item?id={item_id}")
+    try:
+        live = runner.check_item_availability(item_id, target_url)
+    except ScanAlreadyRunningError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    followup_status = row.get("followup_status") or "to_contact"
+    if live.get("checked") and not live.get("available"):
+        db.update_followup(item_id, followup_status="expired", task_id=task_id)
+        followup_status = "expired"
+
+    return {
+        "checked": bool(live.get("checked")),
+        "available": bool(live.get("available", True)),
+        "item_status": live.get("item_status"),
+        "item_status_str": str(live.get("item_status_str") or ""),
+        "reason": str(live.get("reason") or ""),
+        "followup_status": followup_status,
+    }
+
+
+@router.get("/images/{rel_path:path}")
+def serve_candidate_image(rel_path: str, request: Request) -> FileResponse:
+    _, app_config, _ = _runtime(request)
+    base = app_config.storage.candidates_dir.resolve()
+    target = (base / rel_path).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在或无权访问。")
+    return FileResponse(target)

@@ -1,0 +1,14 @@
+.git/
+.venv/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+web-ui/node_modules/
+web-ui/dist/
+tests/
+*.bak
+*.tmp
