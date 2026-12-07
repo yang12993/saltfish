@@ -473,3 +473,109 @@ def test_docker_cross_os_image_paths_and_bind_mount_write_fallback(
         root_dir=root,
     )
     assert updated_cfg.notification.wecom_scripts_mode == "log_only"
+
+
+def test_deal_detail_mapping_sync_images_and_cache_cleanup(tmp_path: Path, monkeypatch: Any) -> None:
+    import os
+    import time
+
+    root = _make_workspace(tmp_path)
+    db = Database(root / "data/saltfish.db")
+
+    # Seed one notified item with only 1 cached image out of 3 real detail.images + seller sold history
+    run_old_dir = root / "data/candidates/20250101_010101"
+    protected_dir = run_old_dir / "7001"
+    rejected_dir = run_old_dir / "7002"
+    protected_dir.mkdir(parents=True, exist_ok=True)
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    p_img = protected_dir / "img_1.jpg"
+    r_img = rejected_dir / "img_1.jpg"
+    p_img.write_bytes(b"\xff\xd8\xff\xe0" + b"p" * 4096)
+    r_img.write_bytes(b"\xff\xd8\xff\xe0" + b"r" * 4096)
+
+    old_ts = time.time() - 30 * 86400
+    for target in (p_img, protected_dir, r_img, rejected_dir, run_old_dir):
+        os.utime(target, (old_ts, old_ts))
+
+    db.upsert_item(
+        task_id="se3",
+        item={
+            "item_id": "7001",
+            "title": "iPhone SE2 红色 64G 美版",
+            "price": 375.0,
+            "price_raw": "375",
+            "city": "成都",
+            "seller_id": "18097944",
+            "seller_nick": "卖家A",
+            "item_url": "https://www.goofish.com/item?id=7001",
+        },
+        status="notified",
+        detail={
+            "description": "这是完整的卖家原文描述内容",
+            "images": [
+                "https://img.example.com/1.jpg",
+                "https://img.example.com/2.jpg",
+                "https://img.example.com/3.jpg",
+            ],
+            "publish_time": "2026-12-07 20:00",
+            "want_count": 3,
+        },
+        seller_profile={
+            "head": {"display_name": "卖家A", "seller_credit": "信用极好"},
+            "reputation": {"seller_positive_count": "8/8", "seller_positive_rate": "100.0%"},
+            "items": [
+                {"item_id": "1", "title": "古钱币", "price": "40", "status": "在售"},
+                {"item_id": "2", "title": "出两台苹果se2", "price": "850", "status": "已售"},
+                {"item_id": "3", "title": "闲置苹果se2 64G", "price": "460", "status": "已售"},
+            ],
+            "ratings": [{"role_tag": "买家", "rate_text": "好评", "feedback": "不错"}],
+        },
+        local_images=[str(p_img)],
+    )
+    db.upsert_item(
+        task_id="se3",
+        item={"item_id": "7002", "title": "淘汰品", "price": 999.0},
+        status="rejected",
+        local_images=[str(r_img)],
+    )
+
+    client = _authed_client(root)
+
+    # 1. Verify detail.desc, detail.image_urls, counts, and seller_summary.stats
+    detail_res = client.get("/api/deals/7001?task_id=se3")
+    assert detail_res.status_code == 200
+    body = detail_res.json()
+    assert body["detail"]["desc"] == "这是完整的卖家原文描述内容"
+    assert len(body["detail"]["image_urls"]) == 3
+    assert body["total_image_count"] == 3
+    assert body["cached_image_count"] == 1
+    assert body["seller_summary"]["stats"]["digital_sold_count"] == 2
+    assert body["seller_summary"]["reputation"]["seller_positive_rate"] == "100.0%"
+
+    # 2. Verify POST /api/deals/7001/sync-images backfills all 3 images
+    def fake_download(urls: list[str], dest_dir: Path, max_images: int, **kwargs: Any) -> list[str]:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for idx, _ in enumerate(urls[:max_images], start=1):
+            f = dest_dir / f"img_{idx}.jpg"
+            f.write_bytes(b"\xff\xd8\xff\xe0" + b"s" * 3000)
+            out.append(str(f.resolve()))
+        return out
+
+    monkeypatch.setattr("saltfish.web.routers.deals._download_images", fake_download)
+    sync_res = client.post("/api/deals/7001/sync-images?task_id=se3")
+    assert sync_res.status_code == 200
+    sync_body = sync_res.json()
+    assert sync_body["cached_image_count"] == 3
+    assert sync_body["total_image_count"] == 3
+    assert len(sync_body["image_urls"]) == 3
+
+    # 3. Verify cache cleanup deletes expired rejected dir (7002) while keeping synced protected images (7001)
+    # Restore 7001 back to protected_dir before testing cleanup protection
+    db.update_local_images("7001", [str(p_img)], task_id="se3")
+    cl_res = client.post("/api/settings/cleanup-cache", json={"days": 14, "dry_run": False})
+    assert cl_res.status_code == 200
+    cl_body = cl_res.json()
+    assert cl_body["result"]["removed_dirs"] >= 1
+    assert not rejected_dir.exists()
+    assert p_img.exists()

@@ -120,6 +120,33 @@ def apply_hard_filters(item: dict[str, Any], task: WatchTask) -> FilterResult:
     return FilterResult(True, "ok")
 
 
+def apply_detail_filters(item: dict[str, Any], task: WatchTask) -> FilterResult:
+    """Re-run deterministic checks on Stage-2 full detail (description & updated price)."""
+    if item.get("is_available") is False:
+        reason = str(item.get("unavailable_reason") or "sold_or_offshelf").strip()
+        return FilterResult(False, f"item_unavailable:{reason}")
+
+    price = item.get("price")
+    if price is None:
+        price = parse_price(item.get("price_raw"))
+    if price is not None:
+        if task.min_price is not None and price < task.min_price:
+            return FilterResult(False, f"detail_price_below_min:{price}<{task.min_price}")
+        if task.max_price is not None and price > task.max_price:
+            return FilterResult(False, f"detail_price_above_max:{price}>{task.max_price}")
+
+    title = str(item.get("title") or "")
+    description = str(item.get("description") or item.get("desc") or "")
+    seller_nick = str(item.get("seller_nick") or "")
+    combined_norm = normalize_text(f"{title} {description} {seller_nick}")
+
+    for word in task.exclude_words:
+        if keyword_matches(word, combined_norm):
+            return FilterResult(False, f"detail_exclude_word:{word}")
+
+    return FilterResult(True, "ok")
+
+
 def evaluate_keyword_rules(keywords: list[str], search_text: str) -> dict[str, Any]:
     """Evaluate OR keyword rules for `decision_mode: keyword` tasks."""
     normalized_text = normalize_text(search_text)

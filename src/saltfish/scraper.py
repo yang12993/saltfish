@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,9 +16,15 @@ from saltfish.accounts import load_cookies_from_state_file, resolve_session_plan
 from saltfish.browser import CDPClient, check_page_gate, open_chrome_cdp
 from saltfish.config import AppConfig, WatchTask
 from saltfish.db import Database
-from saltfish.filters import apply_hard_filters, evaluate_keyword_rules, parse_price
+from saltfish.filters import (
+    apply_detail_filters,
+    apply_hard_filters,
+    evaluate_keyword_rules,
+    parse_price,
+)
 from saltfish.guard import FailureGuard, compute_state_fingerprint
-from saltfish.market import build_market_reference
+from saltfish.market import build_market_reference, rank_stage1_candidates
+from saltfish.notifier import clean_desktop_link
 from saltfish.parser import (
     calculate_reputation,
     detect_mtop_block,
@@ -320,52 +327,193 @@ def _scrape_seller_profile(cdp: CDPClient, seller_id: str) -> dict[str, Any]:
     return profile
 
 
+_DIGITAL_ITEM_KEYWORDS = (
+    "iphone",
+    "苹果",
+    "se2",
+    "se3",
+    "手机",
+    "小米",
+    "红米",
+    "华为",
+    "荣耀",
+    "oppo",
+    "vivo",
+    "一加",
+    "三星",
+    "ipad",
+    "airpods",
+    "macbook",
+    "数码",
+)
+
+
+def summarize_seller_profile(sp: dict[str, Any] | None) -> dict[str, Any]:
+    """Produce structured selling/sold breakdown, digital-device counts, and non-positive ratings."""
+    profile = sp if isinstance(sp, dict) else {}
+    raw_items = [it for it in (profile.get("items") or []) if isinstance(it, dict)]
+    raw_ratings = [rt for rt in (profile.get("ratings") or []) if isinstance(rt, dict)]
+
+    selling_items: list[dict[str, Any]] = []
+    sold_items: list[dict[str, Any]] = []
+    digital_selling = 0
+    digital_sold = 0
+
+    for it in raw_items:
+        title_lower = str(it.get("title") or "").lower()
+        is_digital = any(k in title_lower for k in _DIGITAL_ITEM_KEYWORDS)
+        if str(it.get("status") or "") == "已售":
+            sold_items.append(it)
+            if is_digital:
+                digital_sold += 1
+        else:
+            selling_items.append(it)
+            if is_digital:
+                digital_selling += 1
+
+    negative_ratings: list[dict[str, Any]] = []
+    positive_ratings: list[dict[str, Any]] = []
+    for rt in raw_ratings:
+        rate_text = str(rt.get("rate_text") or "")
+        if "差评" in rate_text or "中评" in rate_text:
+            negative_ratings.append(rt)
+        else:
+            positive_ratings.append(rt)
+
+    return {
+        "total_sampled": len(raw_items),
+        "selling_count": len(selling_items),
+        "sold_count": len(sold_items),
+        "digital_selling_count": digital_selling,
+        "digital_sold_count": digital_sold,
+        "negative_rating_count": len(negative_ratings),
+        "selling_items": selling_items,
+        "sold_items": sold_items,
+        "negative_ratings": negative_ratings,
+        "positive_ratings": positive_ratings,
+    }
+
+
+def _select_image_urls(
+    image_urls: list[str],
+    max_images: int,
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Select primary and fallback (1-based index, url) pairs, balancing head and tail when capped."""
+    indexed = [(idx, u) for idx, u in enumerate(image_urls, start=1) if u]
+    if max_images <= 0 or not indexed:
+        return [], []
+    if max_images >= len(indexed):
+        return indexed, []
+
+    head_count = (max_images + 1) // 2
+    tail_count = max_images - head_count
+    head = indexed[:head_count]
+    tail = indexed[-tail_count:] if tail_count > 0 else []
+    selected_indices = {idx for idx, _ in head} | {idx for idx, _ in tail}
+    primary = sorted(head + tail, key=lambda pair: pair[0])
+    fallback = [pair for pair in indexed if pair[0] not in selected_indices]
+    return primary, fallback
+
+
 def _download_images(
     image_urls: list[str],
     dest_dir: Path,
     max_images: int,
     *,
     no_proxy: bool = True,
+    log_callback: Callable[[str], None] | None = None,
+    max_retries: int = 2,
+    retry_delay_sec: float = 0.6,
 ) -> list[str]:
-    """Download up to max_images product images for Antigravity visual review."""
+    """Download up to max_images product images with retry and fallback backfill."""
     if max_images <= 0 or not image_urls:
         return []
+    primary, fallback = _select_image_urls(image_urls, max_images)
+    if not primary:
+        return []
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if no_proxy
         else urllib.request.build_opener()
     )
-    saved: list[str] = []
-    for idx, url in enumerate(image_urls[:max_images], start=1):
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": _IMAGE_USER_AGENT,
-                    "Referer": "https://www.goofish.com/",
-                },
-            )
-            with opener.open(req, timeout=15) as resp:
-                if resp.status != 200:
-                    continue
-                body = resp.read()
-                content_type = (resp.headers.get("Content-Type") or "").lower()
-            if len(body) < 2048:
-                continue
-            ext = ".png" if "png" in content_type else ".webp" if "webp" in content_type else ".jpg"
-            out_path = dest_dir / f"img_{idx}{ext}"
-            out_path.write_bytes(body)
-            saved.append(str(out_path.resolve()))
-        except Exception:
-            continue
-    return saved
+    target_count = min(max_images, len(primary) + len(fallback))
+    saved_pairs: list[tuple[int, str]] = []
+
+    def _try_fetch(orig_idx: int, url: str) -> str | None:
+        last_err: str = ""
+        for attempt in range(max(1, max_retries)):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": _IMAGE_USER_AGENT,
+                        "Referer": "https://www.goofish.com/",
+                    },
+                )
+                with opener.open(req, timeout=15) as resp:
+                    if resp.status != 200:
+                        last_err = f"HTTP {resp.status}"
+                    else:
+                        body = resp.read()
+                        content_type = (resp.headers.get("Content-Type") or "").lower()
+                        if len(body) < 2048:
+                            last_err = f"body too small ({len(body)}B)"
+                        else:
+                            ext = ".png" if "png" in content_type else ".webp" if "webp" in content_type else ".jpg"
+                            out_path = dest_dir / f"img_{orig_idx}{ext}"
+                            out_path.write_bytes(body)
+                            return str(out_path.resolve())
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt + 1 < max(1, max_retries) and retry_delay_sec > 0:
+                time.sleep(retry_delay_sec)
+        if log_callback is not None:
+            try:
+                log_callback(f"[image] 下载第 {orig_idx} 张失败 ({last_err}): {url[:80]}")
+            except Exception:
+                pass
+        return None
+
+    for orig_idx, url in primary + fallback:
+        if len(saved_pairs) >= target_count:
+            break
+        path_str = _try_fetch(orig_idx, url)
+        if path_str:
+            saved_pairs.append((orig_idx, path_str))
+
+    saved_pairs.sort(key=lambda pair: pair[0])
+    return [p for _, p in saved_pairs]
+
+
+def _stage2_slot_decision(
+    *,
+    candidates_count: int,
+    burst_used: int,
+    detail_requests: int,
+    is_high_value: bool,
+    regular_target: int,
+    burst_extra: int,
+    hard_req_limit: int,
+) -> str:
+    """Decide whether to crawl Stage-2 detail: 'regular', 'burst', 'overflow', or 'hard_cap'."""
+    if detail_requests >= hard_req_limit:
+        return "hard_cap"
+    if candidates_count < regular_target:
+        return "regular"
+    if is_high_value and burst_used < burst_extra:
+        return "burst"
+    return "overflow"
 
 
 def _write_candidate_reports(
     run_dir: Path,
     run_id: str,
     candidates: list[dict[str, Any]],
+    *,
+    overflow_items: list[dict[str, Any]] | None = None,
+    task_stats: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, Path]:
     run_dir.mkdir(parents=True, exist_ok=True)
     json_path = run_dir / "candidates.json"
@@ -373,12 +521,31 @@ def _write_candidate_reports(
 
     json_path.write_text(json.dumps(candidates, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    overflow_list = overflow_items or []
+    burst_total = sum(1 for c in candidates if c.get("is_burst_candidate"))
+    summary_line = f"共待审阅候选商品：**{len(candidates)}** 件"
+    if burst_total > 0:
+        summary_line += f"（含高价值弹性追加 **{burst_total}** 件）"
+    if overflow_list:
+        summary_line += f"；另有 **{len(overflow_list)}** 件普通初筛商品已留待下轮扫描"
+    summary_line += "。"
+
     lines = [
         f"# Saltfish 候选商品审阅清单 ({run_id})",
         "",
-        f"共待审阅候选商品：**{len(candidates)}** 件。",
+        summary_line,
         "",
     ]
+    if task_stats:
+        for st in task_stats:
+            if st.get("stage1_passed", 0) > 0:
+                lines.append(
+                    f"- 任务 `{st['task_id']}`：初筛通过 {st['stage1_passed']} 件 → 详查请求 {st['detail_requests']} 次，"
+                    f"详情拦截 {st['detail_filtered']} 件，有效候选 {st['candidates']} 件"
+                    f"（高价值追加 {st['burst_used']} 件），留待下轮 {st['overflow_count']} 件。"
+                )
+        lines.append("")
+
     for idx, c in enumerate(candidates, start=1):
         market = c.get("market_reference") or {}
         cur_m = market.get("current") or {}
@@ -392,15 +559,31 @@ def _write_candidate_reports(
         sp_items = sp.get("items") or []
         sp_ratings = sp.get("ratings") or []
 
+        burst_tag = " [高价值弹性追加]" if c.get("is_burst_candidate") else ""
+        prio_score = c.get("priority_score")
+        prio_reasons = c.get("priority_reasons") or []
+        prio_line = (
+            f"- **初筛价值分**: `{prio_score}`"
+            + (f"（{' / '.join(prio_reasons)}）" if prio_reasons else "")
+            if prio_score is not None
+            else ""
+        )
+
         lines.extend(
             [
-                f"## {idx}. [{c['task_name']}] {c['title']}",
+                f"## {idx}. [{c['task_name']}]{burst_tag} {c['title']}",
                 f"- **Item ID**: `{c['item_id']}` | **Task ID**: `{c['task_id']}` | **决策模式**: `{c.get('decision_mode', 'ai')}`",
                 f"- **价格**: {c['price_raw'] or c['price']}（原价: {c.get('ori_price') or '-'}）",
                 f"- **城市**: {c['city'] or '未知'} | **发布时间**: {c.get('publish_time') or '-'}",
                 f"- **卖家**: {c['seller_nick'] or '未知'} (`{c.get('seller_id') or '-'}`) | 注册时长: {c.get('seller_reg_duration') or '-'} | 信用: {c.get('seller_credit') or '-'} | 标签: {', '.join(c['seller_tags']) or '无'}",
                 f"- **想要/浏览**: {c.get('want_count', 0)} / {c.get('view_count', 0)}",
                 f"- **商品链接**: {c['item_url']}",
+            ]
+        )
+        if prio_line:
+            lines.append(prio_line)
+        lines.extend(
+            [
                 "",
                 "### 市场行情定位",
                 f"- **定位结论**: {market.get('position_label', '样本不足')}（相对基准中位数 {diff_str}）",
@@ -411,20 +594,40 @@ def _write_candidate_reports(
         )
 
         if sp_head or sp_rep or sp_items or sp_ratings:
+            sp_stats = summarize_seller_profile(sp)
             lines.extend(
                 [
                     "### 卖家完整画像（主页与评价）",
                     f"- **简介**: {sp_head.get('introduction') or '无'} | 在售/已售总数: {sp_head.get('item_count') or '-'} | 评价总数: {sp_head.get('rate_count') or '-'}",
                     f"- **卖家信用/买家信用**: {sp_head.get('seller_credit') or '-'} / {sp_head.get('buyer_credit') or '-'}",
                     f"- **卖家好评 / 买家好评**: {sp_rep.get('seller_positive_count', '-')} ({sp_rep.get('seller_positive_rate', '-')}) / {sp_rep.get('buyer_positive_count', '-')} ({sp_rep.get('buyer_positive_rate', '-')})",
+                    f"- **主页抽样统计**: 共 {sp_stats['total_sampled']} 件（在售 {sp_stats['selling_count']} / 已售 {sp_stats['sold_count']}），其中手机数码类：在售 {sp_stats['digital_selling_count']} / 已售 {sp_stats['digital_sold_count']} | 中差评: {sp_stats['negative_rating_count']} 条",
                 ]
             )
-            if sp_items:
-                sample_items = "; ".join(f"[{it['status']}] {it['title'][:24]} ({it['price']})" for it in sp_items[:6])
-                lines.append(f"- **近期发布抽样**: {sample_items}")
-            if sp_ratings:
-                sample_rates = "; ".join(f"[{rt['role_tag']}/{rt['rate_text']}] {rt['feedback'][:30]}" for rt in sp_ratings[:5])
-                lines.append(f"- **近期评价抽样**: {sample_rates}")
+            if sp_stats["selling_items"]:
+                selling_sample = "; ".join(
+                    f"[在售] {it['title'][:28]} ({it['price']})"
+                    for it in sp_stats["selling_items"][:6]
+                )
+                lines.append(f"- **在售抽样**: {selling_sample}")
+            if sp_stats["sold_items"]:
+                sold_sample = "; ".join(
+                    f"[已售] {it['title'][:28]} ({it['price']})"
+                    for it in sp_stats["sold_items"][:8]
+                )
+                lines.append(f"- **已售抽样**: {sold_sample}")
+            if sp_stats["negative_ratings"]:
+                neg_sample = "; ".join(
+                    f"[{rt['role_tag']}/{rt['rate_text']}] {rt['feedback'][:40]}"
+                    for rt in sp_stats["negative_ratings"]
+                )
+                lines.append(f"- **中差评记录（重点核查）**: {neg_sample}")
+            if sp_stats["positive_ratings"]:
+                pos_sample = "; ".join(
+                    f"[{rt['role_tag']}/{rt['rate_text']}] {rt['feedback'][:30]}"
+                    for rt in sp_stats["positive_ratings"][:5]
+                )
+                lines.append(f"- **近期好评抽样**: {pos_sample}")
             lines.append("")
 
         if c.get("keyword_verdict"):
@@ -437,6 +640,8 @@ def _write_candidate_reports(
                 ]
             )
 
+        local_images = c.get("local_images") or []
+        total_images = len(c.get("images") or []) or len(local_images)
         lines.extend(
             [
                 "### 选品要求 (`ai_criteria`)",
@@ -445,15 +650,34 @@ def _write_candidate_reports(
                 "### 商品详情正文",
                 c.get("description") or "(无正文描述)",
                 "",
-                "### 本地商品图片（请用 read_file 查看核验成色与细节）",
+                f"### 本地商品图片（共 {total_images} 张原图，已缓存 {len(local_images)} 张；请用 read_file 查看核验外观及末尾爱思/关于本机截图）",
             ]
         )
-        local_images = c.get("local_images") or []
         if local_images:
             for img_path in local_images:
                 lines.append(f"- `{img_path}`")
         else:
             lines.append("- (无本地图片)")
+        lines.append("")
+
+    if overflow_list:
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## 未详查溢出清单（共 {len(overflow_list)} 件，已保持未入库留待下轮自动扫描）",
+                "",
+                "| 任务 | 价值分 | 价格 | 城市 | 标题 | 链接 |",
+                "| :--- | :---: | :---: | :--- | :--- | :--- |",
+            ]
+        )
+        for ov in overflow_list[:15]:
+            ov_title = str(ov.get("title") or "").replace("|", "/").replace("\n", " ")[:36]
+            ov_link = clean_desktop_link(str(ov.get("item_url") or ""))
+            ov_price = ov.get("price_raw") or ov.get("price") or "-"
+            lines.append(
+                f"| `{ov.get('task_id', '-')}` | {ov.get('priority_score', '-')} | ¥{ov_price} | {ov.get('city') or '-'} | {ov_title} | {ov_link} |"
+            )
         lines.append("")
 
     md_path.write_text("\n".join(lines), encoding="utf-8")
@@ -469,7 +693,8 @@ def _scan_single_task_with_cdp(
     run_id: str,
     run_dir: Path,
     dry_run: bool,
-) -> tuple[list[dict[str, Any]], int, int, str, str]:
+    log_callback: Callable[[str], None] | None = None,
+) -> tuple[list[dict[str, Any]], int, int, str, str, dict[str, Any]]:
     """Execute search UI filters, pagination, Stage-1 hard filter, Stage-2 details, and seller profiles."""
     # Step 0: Warm-up visit on homepage like a real user
     cdp.navigate("https://www.goofish.com/", wait_sec=2.0)
@@ -490,7 +715,7 @@ def _scan_single_task_with_cdp(
             if gate == "login_required"
             else "检测到闲鱼安全验证/滑块，请手动打开浏览器完成验证。"
         )
-        return [], 0, 0, gate, msg
+        return [], 0, 0, gate, msg, {"task_id": task.id, "stage1_passed": 0, "detail_requests": 0, "detail_filtered": 0, "candidates": 0, "burst_used": 0, "overflow_count": 0, "overflow_items": []}
 
     _dismiss_ad_modal(cdp)
 
@@ -608,8 +833,41 @@ def _scan_single_task_with_cdp(
             continue
         passing.append(item)
 
+    ranked_passing = rank_stage1_candidates(
+        passing,
+        current_prices=current_prices,
+        historical_prices=historical_prices,
+    )
+    regular_target = app_config.scraping.max_detail_per_task
+    burst_extra = app_config.scraping.high_value_burst_extra
+    hard_req_limit = max(regular_target, app_config.scraping.max_detail_requests_per_task)
+
     candidates: list[dict[str, Any]] = []
-    for item in passing[: app_config.scraping.max_detail_per_task]:
+    overflow_entries: list[dict[str, Any]] = []
+    detail_requests = 0
+    detail_filtered_count = 0
+    burst_used = 0
+
+    for rank_idx, entry in enumerate(ranked_passing):
+        item = entry["item"]
+        is_hv = bool(entry["is_high_value"])
+        slot = _stage2_slot_decision(
+            candidates_count=len(candidates),
+            burst_used=burst_used,
+            detail_requests=detail_requests,
+            is_high_value=is_hv,
+            regular_target=regular_target,
+            burst_extra=burst_extra,
+            hard_req_limit=hard_req_limit,
+        )
+        if slot == "hard_cap":
+            overflow_entries.extend(ranked_passing[rank_idx:])
+            break
+        if slot == "overflow":
+            overflow_entries.append(entry)
+            continue
+
+        detail_requests += 1
         _human_delay(app_config.scraping.delay_min_sec, app_config.scraping.delay_max_sec, cdp)
 
         cdp.start_capture(("idle.pc.detail", "idle.item.detail"))
@@ -619,7 +877,17 @@ def _scan_single_task_with_cdp(
         detail_block = next((detect_mtop_block(p) for p in detail_payloads if detect_mtop_block(p)), None)
         gate = check_page_gate(cdp) or detail_block
         if gate:
-            return candidates, len(deduped), filtered_out_count, gate, "访问商品详情时触发登录或安全验证，已立即停止。"
+            meta_stats = {
+                "task_id": task.id,
+                "stage1_passed": len(ranked_passing),
+                "detail_requests": detail_requests,
+                "detail_filtered": detail_filtered_count,
+                "candidates": len(candidates),
+                "burst_used": burst_used,
+                "overflow_count": len(overflow_entries),
+                "overflow_items": [],
+            }
+            return candidates, len(deduped), filtered_out_count, gate, "访问商品详情时触发登录或安全验证，已立即停止。", meta_stats
 
         merged = extract_detail_info(detail_payloads[-1], item) if detail_payloads else _dom_detail_fallback(cdp, item)
 
@@ -632,6 +900,7 @@ def _scan_single_task_with_cdp(
 
         if merged.get("is_available") is False:
             filtered_out_count += 1
+            detail_filtered_count += 1
             reason_val = str(merged.get("unavailable_reason") or "sold_or_offshelf")
             if not dry_run:
                 db.upsert_item(
@@ -639,6 +908,20 @@ def _scan_single_task_with_cdp(
                     item=merged,
                     status="filtered_out",
                     filter_reason=f"item_unavailable:{reason_val}",
+                    detail=merged,
+                )
+            continue
+
+        detail_flt = apply_detail_filters(merged, task)
+        if not detail_flt.passed:
+            filtered_out_count += 1
+            detail_filtered_count += 1
+            if not dry_run:
+                db.upsert_item(
+                    task_id=task.id,
+                    item=merged,
+                    status="filtered_out",
+                    filter_reason=detail_flt.reason,
                     detail=merged,
                 )
             continue
@@ -651,6 +934,7 @@ def _scan_single_task_with_cdp(
         )
         if blacklisted:
             filtered_out_count += 1
+            detail_filtered_count += 1
             if not dry_run:
                 db.upsert_item(task_id=task.id, item=merged, status="filtered_out", filter_reason=f"blacklist:{bl_reason}")
             continue
@@ -683,6 +967,7 @@ def _scan_single_task_with_cdp(
         )
         if sold_in_profile:
             filtered_out_count += 1
+            detail_filtered_count += 1
             merged["is_available"] = False
             merged["unavailable_reason"] = "seller_profile:已售"
             if not dry_run:
@@ -701,6 +986,7 @@ def _scan_single_task_with_cdp(
             run_dir / item["item_id"],
             app_config.scraping.max_images_per_item,
             no_proxy=app_config.browser.no_proxy,
+            log_callback=log_callback,
         )
 
         keyword_verdict: dict[str, Any] | None = None
@@ -717,6 +1003,7 @@ def _scan_single_task_with_cdp(
             keyword_verdict = evaluate_keyword_rules(task.keyword_rules, text_blob)
             initial_status = "approved" if keyword_verdict["is_recommended"] else "rejected"
 
+        is_burst_candidate = slot == "burst"
         candidate_record = {
             "task_id": task.id,
             "task_name": task.name,
@@ -727,8 +1014,14 @@ def _scan_single_task_with_cdp(
             "seller_profile": seller_profile,
             "keyword_verdict": keyword_verdict,
             "local_images": local_images,
+            "priority_score": entry["priority_score"],
+            "priority_reasons": entry["priority_reasons"],
+            "is_high_value": is_hv,
+            "is_burst_candidate": is_burst_candidate,
         }
         candidates.append(candidate_record)
+        if is_burst_candidate:
+            burst_used += 1
 
         if not dry_run:
             db.upsert_item(
@@ -749,7 +1042,31 @@ def _scan_single_task_with_cdp(
                     task_id=task.id,
                 )
 
-    return candidates, len(deduped), filtered_out_count, "ok", ""
+    overflow_summary = [
+        {
+            "task_id": task.id,
+            "item_id": ov["item"].get("item_id", ""),
+            "title": ov["item"].get("title", ""),
+            "price": ov["item"].get("price"),
+            "price_raw": ov["item"].get("price_raw", ""),
+            "city": ov["item"].get("city", ""),
+            "item_url": ov["item"].get("item_url", ""),
+            "priority_score": ov["priority_score"],
+            "is_high_value": ov["is_high_value"],
+        }
+        for ov in overflow_entries
+    ]
+    meta_stats = {
+        "task_id": task.id,
+        "stage1_passed": len(ranked_passing),
+        "detail_requests": detail_requests,
+        "detail_filtered": detail_filtered_count,
+        "candidates": len(candidates),
+        "burst_used": burst_used,
+        "overflow_count": len(overflow_summary),
+        "overflow_items": overflow_summary,
+    }
+    return candidates, len(deduped), filtered_out_count, "ok", "", meta_stats
 
 
 def run_scan(
@@ -784,6 +1101,8 @@ def run_scan(
         "items_seen_total": 0,
         "items_filtered_out": 0,
         "new_candidates": 0,
+        "burst_candidates": 0,
+        "overflow_count": 0,
         "candidates_json": "",
         "candidates_md": "",
         "candidates": [],
@@ -799,6 +1118,8 @@ def run_scan(
         pause_seconds=app_config.guard.pause_seconds,
     )
     all_candidates: list[dict[str, Any]] = []
+    all_overflow: list[dict[str, Any]] = []
+    all_task_stats: list[dict[str, Any]] = []
     run_dir = app_config.storage.candidates_dir / run_id
 
     for task in enabled_tasks:
@@ -835,7 +1156,7 @@ def run_scan(
                 cookies=cookies,
                 ephemeral_profile=ephemeral,
             ) as cdp:
-                cands, seen_cnt, flt_cnt, task_status, task_msg = _scan_single_task_with_cdp(
+                cands, seen_cnt, flt_cnt, task_status, task_msg, task_meta = _scan_single_task_with_cdp(
                     cdp=cdp,
                     task=task,
                     app_config=app_config,
@@ -843,13 +1164,20 @@ def run_scan(
                     run_id=run_id,
                     run_dir=run_dir,
                     dry_run=dry_run,
+                    log_callback=_emit,
                 )
 
             summary["items_seen_total"] += seen_cnt
             summary["items_filtered_out"] += flt_cnt
             all_candidates.extend(cands)
+            all_overflow.extend(task_meta.get("overflow_items") or [])
+            all_task_stats.append({k: v for k, v in task_meta.items() if k != "overflow_items"})
+            burst_note = f"（含高价值追加 {task_meta.get('burst_used', 0)}）" if task_meta.get("burst_used") else ""
+            overflow_note = f"，留待下轮={task_meta.get('overflow_count', 0)}" if task_meta.get("overflow_count") else ""
             _emit(
-                f"[task:{task.id}] 账号 {account_label} 完成：状态={task_status}，抓取={seen_cnt}，过滤={flt_cnt}，新增候选={len(cands)}"
+                f"[task:{task.id}] 账号 {account_label} 完成：状态={task_status}，抓取={seen_cnt}，过滤={flt_cnt}，"
+                f"初筛通过={task_meta.get('stage1_passed', 0)}，详查请求={task_meta.get('detail_requests', 0)}，"
+                f"新增候选={len(cands)}{burst_note}{overflow_note}"
             )
 
             if task_status == "ok":
@@ -879,10 +1207,18 @@ def run_scan(
         summary["status"] = "paused_by_guard"
 
     summary["new_candidates"] = len(all_candidates)
+    summary["burst_candidates"] = sum(1 for c in all_candidates if c.get("is_burst_candidate"))
+    summary["overflow_count"] = len(all_overflow)
     summary["candidates"] = all_candidates
 
     if all_candidates:
-        json_path, md_path = _write_candidate_reports(run_dir, run_id, all_candidates)
+        json_path, md_path = _write_candidate_reports(
+            run_dir,
+            run_id,
+            all_candidates,
+            overflow_items=all_overflow,
+            task_stats=all_task_stats,
+        )
         summary["candidates_json"] = str(json_path.resolve())
         summary["candidates_md"] = str(md_path.resolve())
 

@@ -46,7 +46,9 @@ class ScrapingConfig:
 
     max_pages_per_task: int = 1
     max_detail_per_task: int = 6
-    max_images_per_item: int = 3
+    high_value_burst_extra: int = 4
+    max_detail_requests_per_task: int = 12
+    max_images_per_item: int = 9
     delay_min_sec: float = 2.0
     delay_max_sec: float = 4.5
     sort_by: str = "latest"
@@ -70,6 +72,7 @@ class StorageConfig:
     db_path: Path = Path("data/saltfish.db")
     candidates_dir: Path = Path("data/candidates")
     alerts_log: Path = Path("data/alerts/recommended.md")
+    candidate_retention_days: int = 14
 
 
 @dataclass(frozen=True)
@@ -195,10 +198,18 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
     if delay_min < 0 or delay_max < delay_min:
         raise ValueError("Invalid scraping delay range: require 0 <= delay_min_sec <= delay_max_sec.")
 
+    max_detail = max(1, int(s_raw.get("max_detail_per_task", 6)))
+    burst_extra = max(0, int(s_raw.get("high_value_burst_extra", 4)))
+    raw_req_cap = s_raw.get("max_detail_requests_per_task")
+    default_req_cap = max(12, max_detail + burst_extra)
+    max_detail_requests = max(max_detail, int(raw_req_cap) if raw_req_cap is not None else default_req_cap)
+
     scraping = ScrapingConfig(
         max_pages_per_task=max(1, int(s_raw.get("max_pages_per_task", 1))),
-        max_detail_per_task=max(1, int(s_raw.get("max_detail_per_task", 6))),
-        max_images_per_item=max(0, int(s_raw.get("max_images_per_item", 3))),
+        max_detail_per_task=max_detail,
+        high_value_burst_extra=burst_extra,
+        max_detail_requests_per_task=max_detail_requests,
+        max_images_per_item=max(0, int(s_raw.get("max_images_per_item", 9))),
         delay_min_sec=delay_min,
         delay_max_sec=delay_max,
         sort_by=str(s_raw.get("sort_by", "latest") or "latest"),
@@ -216,6 +227,7 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
         db_path=_resolve_path(base_dir, st_raw.get("db_path", "data/saltfish.db")),
         candidates_dir=_resolve_path(base_dir, st_raw.get("candidates_dir", "data/candidates")),
         alerts_log=_resolve_path(base_dir, st_raw.get("alerts_log", "data/alerts/recommended.md")),
+        candidate_retention_days=max(0, int(st_raw.get("candidate_retention_days", 14))),
     )
 
     scripts_mode = str(n_raw.get("wecom_scripts_mode", "inline") or "inline").strip().lower()
@@ -431,6 +443,8 @@ def save_config_sections(
         "scraping": {
             "max_pages_per_task",
             "max_detail_per_task",
+            "high_value_burst_extra",
+            "max_detail_requests_per_task",
             "max_images_per_item",
             "delay_min_sec",
             "delay_max_sec",
@@ -449,6 +463,7 @@ def save_config_sections(
             "webhook_url",
         },
         "browser": {"start_minimized", "navigation_timeout_ms", "no_proxy"},
+        "storage": {"candidate_retention_days"},
     }
 
     merged = json.loads(json.dumps(raw))

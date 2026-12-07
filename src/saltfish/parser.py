@@ -471,13 +471,20 @@ def extract_detail_info(payload: dict[str, Any], fallback_item: dict[str, Any]) 
     seller_tags = list(dict.fromkeys(seller_tags))
 
     zhima_level = (seller_do.get("zhimaLevelInfo") or {}).get("levelName") if isinstance(seller_do.get("zhimaLevelInfo"), dict) else ""
-    seller_credit = str(
-        zhima_level
-        or seller_do.get("zhimaAuth")
-        or seller_do.get("creditLevel")
-        or seller_do.get("goodRate")
-        or ""
-    ).strip()
+    credit_candidates = (
+        zhima_level,
+        seller_do.get("zhimaAuth"),
+        seller_do.get("creditLevel"),
+        seller_do.get("goodRate"),
+    )
+    seller_credit = ""
+    for cand in credit_candidates:
+        if cand is None or isinstance(cand, bool):
+            continue
+        text = str(cand).strip()
+        if text:
+            seller_credit = text
+            break
     seller_reg_duration = format_registration_days(seller_do.get("userRegDay"))
     seller_item_count = str(seller_do.get("itemCount") or seller_do.get("publishCount") or "").strip()
 

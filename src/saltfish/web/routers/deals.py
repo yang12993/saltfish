@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from saltfish.config import AppConfig, load_config, load_watchlist
 from saltfish.db import Database, VALID_FOLLOWUP_STATUSES
 from saltfish.notifier import clean_desktop_link, convert_goofish_link
+from saltfish.scraper import _download_images, summarize_seller_profile
 from saltfish.web.auth import require_auth
 from saltfish.web.scan_runner import ScanAlreadyRunningError, ScanRunner
 
@@ -75,6 +76,23 @@ def _enrich_deal(row: dict[str, Any], candidates_dir: Path, *, include_heavy: bo
     detail = row.get("detail") or {}
 
     image_urls = _to_image_urls(row.get("local_images") or [], candidates_dir)
+    raw_images = [
+        str(u).strip()
+        for u in (detail.get("images") or detail.get("image_urls") or [])
+        if str(u).strip()
+    ]
+    total_image_count = max(len(raw_images), len(image_urls))
+    cached_image_count = len(image_urls)
+    sp_summary = summarize_seller_profile(seller_profile)
+    seller_stats = {
+        "total_sampled": sp_summary["total_sampled"],
+        "selling_count": sp_summary["selling_count"],
+        "sold_count": sp_summary["sold_count"],
+        "digital_selling_count": sp_summary["digital_selling_count"],
+        "digital_sold_count": sp_summary["digital_sold_count"],
+        "negative_rating_count": sp_summary["negative_rating_count"],
+    }
+
     out: dict[str, Any] = {
         "item_id": row.get("item_id", ""),
         "task_id": row.get("task_id", ""),
@@ -90,6 +108,8 @@ def _enrich_deal(row: dict[str, Any], candidates_dir: Path, *, include_heavy: bo
         "mobile_url": convert_goofish_link(item_url),
         "cover_url": row.get("cover_url", ""),
         "image_urls": image_urls,
+        "total_image_count": total_image_count,
+        "cached_image_count": cached_image_count,
         "status": row.get("status", ""),
         "filter_reason": row.get("filter_reason", ""),
         "agent_reason": row.get("agent_reason", ""),
@@ -111,16 +131,17 @@ def _enrich_deal(row: dict[str, Any], candidates_dir: Path, *, include_heavy: bo
         "seller_summary": {
             "head": seller_profile.get("head") or {},
             "reputation": seller_profile.get("reputation") or {},
-            "items": (seller_profile.get("items") or [])[: (12 if include_heavy else 4)],
-            "ratings": (seller_profile.get("ratings") or [])[: (10 if include_heavy else 0)],
+            "stats": seller_stats,
+            "items": (seller_profile.get("items") or [])[: (20 if include_heavy else 6)],
+            "ratings": (seller_profile.get("ratings") or [])[: (12 if include_heavy else 0)],
         },
     }
     if include_heavy:
         out["detail"] = {
-            "desc": detail.get("desc", ""),
+            "desc": detail.get("description") or detail.get("desc") or "",
             "publish_time": detail.get("publish_time", ""),
             "want_count": detail.get("want_count", 0),
-            "image_urls": detail.get("image_urls") or [],
+            "image_urls": raw_images,
         }
     return out
 
@@ -317,6 +338,51 @@ def check_deal_availability(
         "item_status_str": str(live.get("item_status_str") or ""),
         "reason": str(live.get("reason") or ""),
         "followup_status": followup_status,
+    }
+
+
+@router.post("/deals/{item_id}/sync-images")
+def sync_deal_images(
+    item_id: str,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    _, app_config, db = _runtime(request)
+    row = db.get_item(item_id, task_id=task_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
+
+    detail = row.get("detail") or {}
+    raw_urls = [
+        str(u).strip()
+        for u in (detail.get("images") or detail.get("image_urls") or [])
+        if str(u).strip()
+    ]
+    if not raw_urls and row.get("cover_url"):
+        raw_urls = [str(row["cover_url"]).strip()]
+    if not raw_urls:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该商品记录缺少原始图片链接。")
+
+    dest_dir = app_config.storage.candidates_dir / "synced" / str(item_id)
+    saved = _download_images(
+        raw_urls,
+        dest_dir,
+        max(9, len(raw_urls)),
+        no_proxy=app_config.browser.no_proxy,
+    )
+    if not saved:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="图片补拉失败，原图可能已过期或当前网络访问受限。",
+        )
+
+    db.update_local_images(item_id, saved, task_id=row.get("task_id") or task_id)
+    image_urls = _to_image_urls(saved, app_config.storage.candidates_dir)
+    return {
+        "ok": True,
+        "image_urls": image_urls,
+        "cached_image_count": len(image_urls),
+        "total_image_count": max(len(raw_urls), len(image_urls)),
     }
 
 

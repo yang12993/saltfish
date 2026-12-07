@@ -16,7 +16,9 @@ accounts:
 scraping:
   max_pages_per_task: 1
   max_detail_per_task: 6
-  max_images_per_item: 3
+  high_value_burst_extra: 4
+  max_detail_requests_per_task: 12
+  max_images_per_item: 9
   delay_min_sec: 2.0
   delay_max_sec: 4.5
   sort_by: "latest"
@@ -32,6 +34,7 @@ storage:
   db_path: "data/saltfish.db"
   candidates_dir: "data/candidates"
   alerts_log: "data/alerts/recommended.md"
+  candidate_retention_days: 14
 
 notification:
   windows_toast: true

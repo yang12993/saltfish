@@ -1,7 +1,13 @@
 """Tests for Stage-1 deterministic hard filters and ASCII boundary keyword rules."""
 
 from saltfish.config import WatchTask
-from saltfish.filters import apply_hard_filters, evaluate_keyword_rules, keyword_matches, parse_price
+from saltfish.filters import (
+    apply_detail_filters,
+    apply_hard_filters,
+    evaluate_keyword_rules,
+    keyword_matches,
+    parse_price,
+)
 
 
 def _make_task(**overrides) -> WatchTask:
@@ -83,3 +89,34 @@ def test_apply_hard_filters_rejects_unavailable_item() -> None:
     )
     assert res.passed is False
     assert res.reason == "item_unavailable:item_status=1(卖掉了)"
+
+
+def test_apply_detail_filters_catches_desc_exclude_and_price_range() -> None:
+    task = WatchTask(
+        id="se2",
+        name="se2",
+        enabled=True,
+        keyword="iphone se2",
+        min_price=250,
+        max_price=480,
+        exclude_words=["国行", "ch/a", "wifi机", "不可刷机"],
+    )
+    ok = apply_detail_filters(
+        {"title": "苹果SE2 64G", "description": "美版无锁全原装，爱思全绿可随意还原", "price": 370.0},
+        task,
+    )
+    assert ok.passed is True
+
+    hit_desc = apply_detail_filters(
+        {"title": "苹果SE2 64G", "description": "成色很好，国行64G自用", "price": 370.0},
+        task,
+    )
+    assert hit_desc.passed is False
+    assert hit_desc.reason == "detail_exclude_word:国行"
+
+    hit_price = apply_detail_filters(
+        {"title": "苹果SE2 64G", "description": "美版无锁", "price": 520.0},
+        task,
+    )
+    assert hit_price.passed is False
+    assert "detail_price_above_max" in hit_price.reason

@@ -715,6 +715,10 @@ def build_parser() -> argparse.ArgumentParser:
     gd_rst = gd_sub.add_parser("reset")
     gd_rst.add_argument("--task", dest="task_id", default=None)
 
+    cl_p = sub.add_parser("cleanup", help="Remove expired rejected/filtered candidate image cache")
+    cl_p.add_argument("--days", type=int, default=None, help="Retention days (defaults to config.yaml storage.candidate_retention_days)")
+    cl_p.add_argument("--dry-run", action="store_true", help="Preview freed space without deleting files")
+
     web_p = sub.add_parser("web", help="Start local Web portal & admin console (or manage password)")
     web_p.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for LAN mobile access)")
     web_p.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
@@ -767,6 +771,13 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_blacklist(root_dir, args)
     if args.command == "guard":
         return _cmd_guard(root_dir, args)
+    if args.command == "cleanup":
+        from saltfish.cleanup import cleanup_old_candidates
+
+        app_config, db = _load_runtime(root_dir)
+        result = cleanup_old_candidates(app_config, db, retention_days=args.days, dry_run=args.dry_run)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.command == "web":
         return _cmd_web(root_dir, args)
     return 1

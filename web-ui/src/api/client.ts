@@ -21,12 +21,30 @@ export interface SellerSummary {
     buyer_credit?: string;
   };
   reputation?: {
+    seller_positive_count?: string;
+    seller_positive_rate?: string;
+    buyer_positive_count?: string;
+    buyer_positive_rate?: string;
     positive_rate?: number;
     total_ratings?: number;
     summary?: string;
   };
+  stats?: {
+    total_sampled: number;
+    selling_count: number;
+    sold_count: number;
+    digital_selling_count: number;
+    digital_sold_count: number;
+    negative_rating_count: number;
+  };
   items?: Array<{ item_id?: string; title?: string; price?: string; status?: string }>;
-  ratings?: Array<{ role?: string; rate_type?: string; content?: string; time?: string }>;
+  ratings?: Array<{
+    role_tag?: string;
+    rate_text?: string;
+    feedback?: string;
+    gmt_create?: string;
+    rater_nick?: string;
+  }>;
 }
 
 export interface DealItem {
@@ -44,6 +62,8 @@ export interface DealItem {
   mobile_url: string;
   cover_url: string;
   image_urls: string[];
+  total_image_count?: number;
+  cached_image_count?: number;
   status: string;
   filter_reason: string;
   agent_reason: string;
@@ -180,6 +200,8 @@ export interface SettingsPayload {
   scraping: {
     max_pages_per_task: number;
     max_detail_per_task: number;
+    high_value_burst_extra?: number;
+    max_detail_requests_per_task?: number;
     max_images_per_item: number;
     delay_min_sec: number;
     delay_max_sec: number;
@@ -203,6 +225,13 @@ export interface SettingsPayload {
     start_minimized: boolean;
     navigation_timeout_ms: number;
     no_proxy: boolean;
+  };
+  storage?: {
+    candidate_retention_days: number;
+    run_dirs?: number;
+    file_count?: number;
+    total_bytes?: number;
+    total_mb?: number;
   };
 }
 
@@ -309,6 +338,15 @@ export const api = {
       followup_status: string;
     }>(`/api/deals/${encodeURIComponent(itemId)}/check-availability${qs}`, { method: 'POST' });
   },
+  syncDealImages: (itemId: string, taskId?: string) => {
+    const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : '';
+    return request<{
+      ok: boolean;
+      image_urls: string[];
+      cached_image_count: number;
+      total_image_count: number;
+    }>(`/api/deals/${encodeURIComponent(itemId)}/sync-images${qs}`, { method: 'POST' });
+  },
 
   // Tasks
   getTasks: () => request<{ tasks: WatchTaskConfig[] }>('/api/tasks'),
@@ -394,4 +432,22 @@ export const api = {
     ),
   testWecom: () => request<{ ok: boolean; error?: string }>('/api/settings/wecom/test', { method: 'POST' }),
   unbindWecom: () => request<{ ok: boolean }>('/api/settings/wecom', { method: 'DELETE' }),
+  cleanupCache: (days?: number, dry_run = false) =>
+    request<{
+      ok: boolean;
+      result: {
+        dry_run: boolean;
+        retention_days: number;
+        removed_dirs: number;
+        removed_files: number;
+        freed_mb: number;
+        protected_dirs: number;
+        before_mb: number;
+        after_mb: number;
+      };
+      storage: NonNullable<SettingsPayload['storage']>;
+    }>('/api/settings/cleanup-cache', {
+      method: 'POST',
+      body: JSON.stringify({ days: days ?? null, dry_run }),
+    }),
 };

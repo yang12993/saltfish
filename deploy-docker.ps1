@@ -45,9 +45,27 @@ for ($i = 0; $i -lt 30; $i++) {
 
 $LanIp = ""
 try {
-    $LanIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
-        $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.PrefixOrigin -ne 'WellKnown'
-    } | Select-Object -First 1 -ExpandProperty IPAddress)
+    $VirtualPattern = 'VMware|Virtual|vEthernet|WSL|Radmin|Tailscale|ZeroTier|Loopback|Hyper-V|TAP|TUN|Bluetooth'
+    $NetConfigs = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object {
+        $_.NetAdapter.Status -eq 'Up' -and
+        $_.InterfaceAlias -notmatch $VirtualPattern -and
+        $_.InterfaceDescription -notmatch $VirtualPattern -and
+        $null -ne $_.IPv4Address
+    }
+    $Preferred = $NetConfigs | Where-Object { $null -ne $_.IPv4DefaultGateway } | Select-Object -First 1
+    if (-not $Preferred) {
+        $Preferred = $NetConfigs | Select-Object -First 1
+    }
+    if ($Preferred) {
+        $LanIp = ($Preferred.IPv4Address | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
+    if (-not $LanIp) {
+        $LanIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
+            $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and
+            $_.PrefixOrigin -ne 'WellKnown' -and
+            $_.InterfaceAlias -notmatch $VirtualPattern
+        } | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
 } catch {
     $LanIp = ""
 }

@@ -5,6 +5,7 @@ import { api, type SettingsPayload } from '../../api/client';
 
 const loading = ref(true);
 const settings = ref<SettingsPayload | null>(null);
+const cleaningCache = ref(false);
 const wecomUrlInput = ref('');
 const currentPwd = ref('');
 const newPwd = ref('');
@@ -38,11 +39,31 @@ async function saveRuntimeSettings() {
         wecom_scripts_mode: settings.value.notification.wecom_scripts_mode,
         verify_available_before_notify: settings.value.notification.verify_available_before_notify,
       },
+      storage: settings.value.storage
+        ? { candidate_retention_days: settings.value.storage.candidate_retention_days }
+        : undefined,
     });
     settings.value = res.settings;
     msg.value = '运行参数已验证并保存到 config.yaml';
   } catch (e) {
     err.value = e instanceof Error ? e.message : '保存失败';
+  }
+}
+
+async function cleanupCacheNow() {
+  if (!settings.value) return;
+  cleaningCache.value = true;
+  err.value = '';
+  msg.value = '';
+  try {
+    const days = settings.value.storage?.candidate_retention_days ?? 14;
+    const res = await api.cleanupCache(days, false);
+    settings.value.storage = res.storage;
+    msg.value = `缓存清理完成（保留近 ${res.result.retention_days} 天及全部已推荐商品图片）：删除 ${res.result.removed_dirs} 个目录 / ${res.result.removed_files} 个文件，释放 ${res.result.freed_mb} MB（当前占用 ${res.result.after_mb} MB）。`;
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : '清理缓存失败';
+  } finally {
+    cleaningCache.value = false;
   }
 }
 
@@ -220,8 +241,16 @@ onMounted(loadSettings);
             </select>
           </div>
           <div>
-            <label class="block text-stone-600 mb-1">每任务最大详查商品数</label>
+            <label class="block text-stone-600 mb-1">每任务常规有效候选目标</label>
             <input v-model.number="settings.scraping.max_detail_per_task" type="number" min="1" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-stone-600 mb-1">高价值弹性追加上限（件）</label>
+            <input v-model.number="settings.scraping.high_value_burst_extra" type="number" min="0" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-stone-600 mb-1">单任务详情请求硬上限（防风控）</label>
+            <input v-model.number="settings.scraping.max_detail_requests_per_task" type="number" min="1" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
           </div>
           <div>
             <label class="block text-stone-600 mb-1">每商品保存实拍图上限</label>
@@ -239,16 +268,37 @@ onMounted(loadSettings);
             <label class="block text-stone-600 mb-1">熔断暂停时长 (秒)</label>
             <input v-model.number="settings.guard.pause_seconds" type="number" min="60" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
           </div>
+          <div v-if="settings.storage">
+            <label class="block text-stone-600 mb-1">淘汰品图片缓存保留天数（0=不清理）</label>
+            <input v-model.number="settings.storage.candidate_retention_days" type="number" min="0" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
         </div>
 
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 cursor-pointer"
-          @click="saveRuntimeSettings"
-        >
-          <Save class="w-4 h-4" />
-          <span>保存运行与通知参数</span>
-        </button>
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 cursor-pointer"
+            @click="saveRuntimeSettings"
+          >
+            <Save class="w-4 h-4" />
+            <span>保存运行与通知参数</span>
+          </button>
+
+          <div v-if="settings.storage" class="flex flex-wrap items-center gap-2.5 text-xs text-stone-600">
+            <span>
+              当前图片缓存：<b>{{ settings.storage.total_mb ?? 0 }} MB</b>（{{ settings.storage.run_dirs ?? 0 }} 轮 / {{ settings.storage.file_count ?? 0 }} 文件）
+            </span>
+            <button
+              type="button"
+              :disabled="cleaningCache"
+              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-stone-300 text-xs text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+              @click="cleanupCacheNow"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>{{ cleaningCache ? '清理中...' : '清理过期淘汰缓存' }}</span>
+            </button>
+          </div>
+        </div>
       </section>
 
       <!-- Web Password -->

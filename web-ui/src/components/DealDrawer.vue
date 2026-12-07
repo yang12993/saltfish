@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   X,
   ChevronLeft,
@@ -15,6 +15,7 @@ import {
   MessageSquareText,
   ZoomIn,
   RefreshCw,
+  ImageDown,
 } from 'lucide-vue-next';
 import { api, type DealItem } from '../api/client';
 import { copyText } from '../utils/clipboard';
@@ -47,6 +48,7 @@ const blacklistReason = ref('实拍图/主页疑似职业贩子或机况异常')
 const dismissSellerItems = ref(true);
 const checkingAvail = ref(false);
 const availResult = ref<{ checked: boolean; available: boolean; item_status_str: string; reason: string } | null>(null);
+const syncingImages = ref(false);
 const actionError = ref('');
 
 const images = computed(() => {
@@ -54,6 +56,49 @@ const images = computed(() => {
   if (deal.value.image_urls?.length) return deal.value.image_urls;
   if (deal.value.cover_url) return [deal.value.cover_url];
   return [];
+});
+
+const totalImageCount = computed(() => {
+  if (!deal.value) return 0;
+  return Math.max(deal.value.total_image_count ?? 0, images.value.length);
+});
+
+const cachedImageCount = computed(() => {
+  if (!deal.value) return 0;
+  return deal.value.cached_image_count ?? deal.value.image_urls?.length ?? 0;
+});
+
+const hasUncachedImages = computed(() => totalImageCount.value > cachedImageCount.value);
+
+function stepImage(delta: number) {
+  const len = images.value.length;
+  if (len <= 1) return;
+  activeImgIdx.value = (activeImgIdx.value + delta + len) % len;
+}
+
+function handleLightboxKeydown(e: KeyboardEvent) {
+  if (!zoomOpen.value) return;
+  if (e.key === 'Escape') {
+    zoomOpen.value = false;
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    stepImage(-1);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    stepImage(1);
+  }
+}
+
+watch(zoomOpen, (open) => {
+  if (open) {
+    window.addEventListener('keydown', handleLightboxKeydown);
+  } else {
+    window.removeEventListener('keydown', handleLightboxKeydown);
+  }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleLightboxKeydown);
 });
 
 const hasScripts = computed(() => {
@@ -176,6 +221,26 @@ async function checkAvailabilityNow() {
     checkingAvail.value = false;
   }
 }
+
+async function syncAllImages() {
+  if (!deal.value) return;
+  syncingImages.value = true;
+  actionError.value = '';
+  try {
+    const res = await api.syncDealImages(deal.value.item_id, deal.value.task_id);
+    deal.value.image_urls = res.image_urls;
+    deal.value.cached_image_count = res.cached_image_count;
+    deal.value.total_image_count = res.total_image_count;
+    if (activeImgIdx.value >= res.image_urls.length) {
+      activeImgIdx.value = 0;
+    }
+    emit('updated');
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : '补拉实拍图失败';
+  } finally {
+    syncingImages.value = false;
+  }
+}
 </script>
 
 <template>
@@ -253,6 +318,19 @@ async function checkAvailabilityNow() {
               @click="activeImgIdx = idx"
             >
               <img :src="img" class="w-full h-full object-cover" alt="" />
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-2 text-xs text-stone-500 pt-0.5">
+            <span>实拍图：已缓存 {{ cachedImageCount }} / 共 {{ totalImageCount }} 张</span>
+            <button
+              v-if="hasUncachedImages"
+              type="button"
+              :disabled="syncingImages"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 disabled:opacity-50 font-medium cursor-pointer"
+              @click="syncAllImages"
+            >
+              <ImageDown class="w-3.5 h-3.5" />
+              <span>{{ syncingImages ? '正在补拉原图...' : `补拉全部 ${totalImageCount} 张实拍图` }}</span>
             </button>
           </div>
         </div>
@@ -499,27 +577,58 @@ async function checkAvailabilityNow() {
           </div>
 
           <div class="rounded-2xl border border-stone-200 p-4 space-y-2">
-            <div class="text-xs font-semibold text-stone-700">卖家画像摘要</div>
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-stone-700">卖家画像摘要</div>
+              <span
+                v-if="deal.seller_summary?.stats && (deal.seller_summary.stats.digital_sold_count >= 2 || deal.seller_summary.stats.digital_selling_count >= 3)"
+                class="text-[10px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold"
+              >
+                高频出机提醒
+              </span>
+            </div>
             <div class="text-xs text-stone-600 space-y-1">
               <div>昵称：{{ deal.seller_summary?.head?.display_name || deal.seller_nick || '-' }}</div>
               <div>卖家信用：{{ deal.seller_summary?.head?.seller_credit || '-' }}</div>
               <div>买家信用：{{ deal.seller_summary?.head?.buyer_credit || '-' }}</div>
-              <div v-if="deal.seller_summary?.reputation?.positive_rate !== undefined">
+              <div v-if="deal.seller_summary?.reputation?.seller_positive_rate || deal.seller_summary?.reputation?.buyer_positive_rate">
+                好评率：卖家 {{ deal.seller_summary.reputation.seller_positive_rate || '-' }}（{{ deal.seller_summary.reputation.seller_positive_count || '-' }}） /
+                买家 {{ deal.seller_summary.reputation.buyer_positive_rate || '-' }}（{{ deal.seller_summary.reputation.buyer_positive_count || '-' }}）
+              </div>
+              <div v-else-if="deal.seller_summary?.reputation?.positive_rate !== undefined">
                 好评率：{{ deal.seller_summary.reputation.positive_rate }}%
+              </div>
+              <div v-if="deal.seller_summary?.stats?.total_sampled" class="text-[11px] text-stone-600">
+                抽样 {{ deal.seller_summary.stats.total_sampled }} 件（在售 {{ deal.seller_summary.stats.selling_count }} / 已售 {{ deal.seller_summary.stats.sold_count }}）·
+                <span :class="deal.seller_summary.stats.digital_sold_count >= 2 ? 'text-rose-700 font-semibold' : ''">
+                  手机数码：在售 {{ deal.seller_summary.stats.digital_selling_count }} / 已售 {{ deal.seller_summary.stats.digital_sold_count }}
+                </span>
+                <span v-if="deal.seller_summary.stats.negative_rating_count > 0" class="text-rose-700 font-semibold">
+                  · 中差评 {{ deal.seller_summary.stats.negative_rating_count }}
+                </span>
               </div>
               <div v-if="deal.seller_summary?.head?.introduction" class="text-stone-500">
                 简介：{{ deal.seller_summary.head.introduction }}
               </div>
             </div>
             <div v-if="deal.seller_summary?.items?.length" class="pt-1 border-t border-stone-100 space-y-1">
-              <div class="text-[11px] font-medium text-stone-500">主页近期在售/已售抽样</div>
-              <div
-                v-for="(it, i) in deal.seller_summary.items.slice(0, 5)"
-                :key="i"
-                class="text-[11px] text-stone-600 flex justify-between gap-2"
-              >
-                <span class="truncate">{{ it.title }}</span>
-                <span class="shrink-0 text-stone-400">¥{{ it.price }} · {{ it.status }}</span>
+              <div class="text-[11px] font-medium text-stone-500">主页近期在售 / 已售抽样</div>
+              <div class="max-h-44 overflow-y-auto space-y-1 pr-1">
+                <div
+                  v-for="(it, i) in deal.seller_summary.items.slice(0, 14)"
+                  :key="i"
+                  class="text-[11px] text-stone-600 flex items-center justify-between gap-2"
+                >
+                  <span class="truncate">{{ it.title }}</span>
+                  <span class="shrink-0 flex items-center gap-1">
+                    <span class="text-stone-400">¥{{ it.price }}</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[10px]"
+                      :class="it.status === '已售' ? 'bg-stone-100 text-stone-500' : 'bg-emerald-50 text-emerald-700'"
+                    >
+                      {{ it.status }}
+                    </span>
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -530,10 +639,36 @@ async function checkAvailabilityNow() {
     <!-- Image Lightbox -->
     <div
       v-if="zoomOpen && images.length"
-      class="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4"
-      @click="zoomOpen = false"
+      class="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4 select-none"
+      @click.self="zoomOpen = false"
     >
-      <img :src="images[activeImgIdx]" class="max-h-full max-w-full object-contain" alt="放大实拍图" />
+      <button
+        type="button"
+        class="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+        @click="zoomOpen = false"
+      >
+        <X class="w-5 h-5" />
+      </button>
+      <div class="absolute top-5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/60 text-white text-xs">
+        {{ activeImgIdx + 1 }} / {{ images.length }}（键盘 ← → 切换 · Esc 关闭）
+      </div>
+      <button
+        v-if="images.length > 1"
+        type="button"
+        class="absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer"
+        @click.stop="stepImage(-1)"
+      >
+        <ChevronLeft class="w-6 h-6" />
+      </button>
+      <img :src="images[activeImgIdx]" class="max-h-[88vh] max-w-[90vw] object-contain" alt="放大实拍图" />
+      <button
+        v-if="images.length > 1"
+        type="button"
+        class="absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer"
+        @click.stop="stepImage(1)"
+      >
+        <ChevronRight class="w-6 h-6" />
+      </button>
     </div>
 
     <!-- Blacklist Modal -->

@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
+from saltfish.cleanup import cleanup_old_candidates, get_candidates_storage_stats
 from saltfish.config import (
     clear_wecom_bot_url,
     load_config,
@@ -16,6 +17,7 @@ from saltfish.config import (
     save_config_sections,
     save_wecom_bot_url,
 )
+from saltfish.db import Database
 from saltfish.notifier import is_valid_http_url, send_wecom_bot
 from saltfish.web.auth import require_auth
 
@@ -33,6 +35,8 @@ def _serialize_settings(root_dir: Path) -> dict[str, Any]:
         "scraping": {
             "max_pages_per_task": app_config.scraping.max_pages_per_task,
             "max_detail_per_task": app_config.scraping.max_detail_per_task,
+            "high_value_burst_extra": app_config.scraping.high_value_burst_extra,
+            "max_detail_requests_per_task": app_config.scraping.max_detail_requests_per_task,
             "max_images_per_item": app_config.scraping.max_images_per_item,
             "delay_min_sec": app_config.scraping.delay_min_sec,
             "delay_max_sec": app_config.scraping.delay_max_sec,
@@ -60,6 +64,10 @@ def _serialize_settings(root_dir: Path) -> dict[str, Any]:
             "navigation_timeout_ms": app_config.browser.navigation_timeout_ms,
             "no_proxy": app_config.browser.no_proxy,
         },
+        "storage": {
+            "candidate_retention_days": app_config.storage.candidate_retention_days,
+            **get_candidates_storage_stats(app_config.storage.candidates_dir),
+        },
     }
 
 
@@ -69,6 +77,12 @@ class SettingsUpdatePayload(BaseModel):
     guard: dict[str, Any] | None = None
     notification: dict[str, Any] | None = None
     browser: dict[str, Any] | None = None
+    storage: dict[str, Any] | None = None
+
+
+class CleanupCachePayload(BaseModel):
+    days: int | None = None
+    dry_run: bool = False
 
 
 class WeComBindPayload(BaseModel):
@@ -146,3 +160,24 @@ def test_wecom(request: Request) -> dict[str, Any]:
 def unbind_wecom(request: Request) -> dict[str, Any]:
     removed = clear_wecom_bot_url(request.app.state.root_dir)
     return {"ok": True, "removed": removed}
+
+
+@router.post("/cleanup-cache")
+def cleanup_cache_endpoint(payload: CleanupCachePayload, request: Request) -> dict[str, Any]:
+    root_dir: Path = request.app.state.root_dir
+    app_config = load_config(root_dir / "config.yaml", root_dir=root_dir)
+    db = Database(app_config.storage.db_path)
+    result = cleanup_old_candidates(
+        app_config,
+        db,
+        retention_days=payload.days,
+        dry_run=payload.dry_run,
+    )
+    return {
+        "ok": True,
+        "result": result,
+        "storage": {
+            "candidate_retention_days": app_config.storage.candidate_retention_days,
+            **get_candidates_storage_stats(app_config.storage.candidates_dir),
+        },
+    }

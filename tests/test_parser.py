@@ -185,3 +185,17 @@ def test_item_availability_detection_detail_and_dom() -> None:
     )
     assert sold_dom is False
     assert reason_dom == "dom:卖掉了"
+
+
+def test_seller_credit_skips_boolean_zhima_auth() -> None:
+    res = extract_detail_info(
+        {
+            "ret": ["SUCCESS::调用成功"],
+            "data": {
+                "itemDO": {"title": "SE3", "itemStatus": 0},
+                "sellerDO": {"nick": "测试卖家", "zhimaAuth": True},
+            },
+        },
+        {"item_id": "2"},
+    )
+    assert res["seller_credit"] == ""

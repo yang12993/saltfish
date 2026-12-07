@@ -826,3 +826,47 @@ class Database:
             else:
                 cur = conn.execute("DELETE FROM failure_guard")
             return cur.rowcount
+
+    def update_local_images(
+        self,
+        item_id: str,
+        local_images: list[str],
+        *,
+        task_id: str | None = None,
+    ) -> int:
+        payload = json.dumps(list(local_images), ensure_ascii=False)
+        with self._connect() as conn:
+            if task_id:
+                cur = conn.execute(
+                    "UPDATE items SET local_images_json = ? WHERE item_id = ? AND task_id = ?",
+                    (payload, str(item_id), str(task_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE items SET local_images_json = ? WHERE item_id = ?",
+                    (payload, str(item_id)),
+                )
+            return cur.rowcount
+
+    def list_protected_image_paths(self) -> list[str]:
+        """Return all local image paths belonging to approved/notified/pending_review items."""
+        paths: list[str] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT local_images_json FROM items
+                WHERE status IN ('approved', 'notified', 'pending_review')
+                  AND local_images_json IS NOT NULL
+                  AND local_images_json != ''
+                """
+            ).fetchall()
+        for row in rows:
+            try:
+                parsed = json.loads(row["local_images_json"] or "[]")
+            except Exception:
+                parsed = []
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if isinstance(entry, str) and entry.strip():
+                        paths.append(entry.strip())
+        return paths
