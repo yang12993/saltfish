@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
-import { Search, RefreshCw, ImageOff, MessageSquareText, Sparkles } from 'lucide-vue-next';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { Search, RefreshCw, ImageOff, MessageSquareText, Sparkles, CheckCheck } from 'lucide-vue-next';
 import { api, type DealItem, type TaskMeta } from '../api/client';
 import DealDrawer from '../components/DealDrawer.vue';
 import {
@@ -17,10 +17,14 @@ const tasks = ref<TaskMeta[]>([]);
 const errorMsg = ref('');
 
 const selectedTask = ref('');
-const selectedFollowup = ref('');
+const selectedFollowup = ref('active');
 const statusScope = ref<'recommended' | 'pending_review'>('recommended');
 const searchQuery = ref('');
 const sortBy = ref<'latest' | 'score'>('latest');
+
+const pruningSold = ref(false);
+const pruneMsg = ref('');
+let prunePollTimer: number | null = null;
 
 const activeDeal = ref<{ itemId: string; taskId: string } | null>(null);
 
@@ -50,7 +54,56 @@ watch([selectedTask, selectedFollowup, statusScope, sortBy], () => {
   loadDeals();
 });
 
+function stopPrunePoll() {
+  if (prunePollTimer !== null) {
+    window.clearInterval(prunePollTimer);
+    prunePollTimer = null;
+  }
+}
+
+async function handlePruneSold() {
+  if (pruningSold.value) return;
+  pruningSold.value = true;
+  errorMsg.value = '';
+  pruneMsg.value = '正在启动 Chrome 分批检查活跃好物是否在售，请稍候...';
+  try {
+    await api.triggerPruneSold({ force: true });
+    stopPrunePoll();
+    prunePollTimer = window.setInterval(async () => {
+      try {
+        const st = await api.getRunStatus();
+        if (!st.running) {
+          stopPrunePoll();
+          pruningSold.value = false;
+          if (st.last_error) {
+            errorMsg.value = `检查已售失败：${st.last_error}`;
+            pruneMsg.value = '';
+          } else {
+            const sum = (st.last_summary || {}) as Record<string, unknown>;
+            const checked = Number(sum.checked ?? 0);
+            const expired = Number(sum.marked_expired ?? 0);
+            const freedMb = Number(sum.freed_mb ?? 0);
+            const gateReason = String(sum.gate_reason || '');
+            pruneMsg.value = gateReason
+              ? `已售巡检部分完成（触发校验 ${gateReason}）：已检 ${checked} 件，下架/已售归档 ${expired} 件。`
+              : `已售巡检完成：已检 ${checked} 件，自动归档已售/下架 ${expired} 件，释放失效图片缓存 ${freedMb} MB。`;
+            await loadDeals();
+          }
+        }
+      } catch {
+        stopPrunePoll();
+        pruningSold.value = false;
+      }
+    }, 1500);
+  } catch (err) {
+    pruningSold.value = false;
+    pruneMsg.value = '';
+    errorMsg.value = err instanceof Error ? err.message : '启动已售检查失败';
+  }
+}
+
 onMounted(loadDeals);
+onUnmounted(stopPrunePoll);
 </script>
 
 <template>
@@ -90,6 +143,16 @@ onMounted(loadDeals);
         </button>
         <button
           type="button"
+          :disabled="pruningSold"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-stone-200 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+          title="分批检查最久未检的活跃好物，已售出/下架将自动归档并释放图片缓存"
+          @click="handlePruneSold"
+        >
+          <CheckCheck class="w-3.5 h-3.5 text-emerald-600" />
+          <span>{{ pruningSold ? '巡检在售中...' : '清理已售商品' }}</span>
+        </button>
+        <button
+          type="button"
           class="p-2 rounded-xl bg-white border border-stone-200 text-stone-600 hover:bg-stone-100 cursor-pointer"
           title="刷新"
           @click="loadDeals"
@@ -126,10 +189,18 @@ onMounted(loadDeals);
         <button
           type="button"
           class="px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer"
+          :class="selectedFollowup === 'active' ? 'bg-stone-900 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'"
+          @click="selectedFollowup = 'active'"
+        >
+          活跃好物 ({{ counts.active_total ?? counts.recommended_total ?? 0 }})
+        </button>
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer"
           :class="selectedFollowup === '' ? 'bg-stone-900 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'"
           @click="selectedFollowup = ''"
         >
-          全部跟进
+          全部历史 ({{ counts.recommended_total || 0 }})
         </button>
         <button
           v-for="(label, key) in FOLLOWUP_LABELS"
@@ -173,6 +244,9 @@ onMounted(loadDeals);
       </div>
     </div>
 
+    <p v-if="pruneMsg" class="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-800">
+      {{ pruneMsg }}
+    </p>
     <p v-if="errorMsg" class="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-700">
       {{ errorMsg }}
     </p>

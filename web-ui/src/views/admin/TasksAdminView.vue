@@ -35,6 +35,8 @@ function emptyTask(): WatchTaskConfig {
     exclude_seller_tags: ['商家', '严选'],
     cities: [],
     max_pages: 2,
+    ocr_profile: '',
+    exclude_pickup_only: false,
     ai_criteria: '',
   };
 }
@@ -157,6 +159,8 @@ onMounted(loadTasks);
             <span>个人闲置：{{ t.personal_only ? '是' : '否' }}</span>
             <span>排除词：{{ t.exclude_words.length }} 个</span>
             <span>审阅模式：{{ t.decision_mode }}</span>
+            <span v-if="t.exclude_pickup_only" class="text-amber-700 font-medium">过滤仅自提</span>
+            <span v-if="t.ocr_profile" class="text-sky-700 font-medium">验机OCR：{{ t.ocr_profile }}</span>
           </div>
           <p v-if="t.ai_criteria" class="text-xs text-stone-400 line-clamp-2">{{ t.ai_criteria }}</p>
         </div>
@@ -257,6 +261,13 @@ onMounted(loadTasks);
                 <option value="keyword">keyword（纯规则自动判定）</option>
               </select>
             </div>
+            <div>
+              <label class="block text-xs font-medium text-stone-700 mb-1">本地验机 OCR 模板 (ocr_profile)</label>
+              <select v-model="form.ocr_profile" class="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm bg-white">
+                <option value="">不启用（通用/非苹果品类）</option>
+                <option value="apple_phone">apple_phone（爱思/沙漏/关于本机/电池与未知部件）</option>
+              </select>
+            </div>
           </div>
 
           <div class="flex flex-wrap gap-4 pt-1">
@@ -271,6 +282,10 @@ onMounted(loadTasks);
             <label class="inline-flex items-center gap-2 text-xs font-medium text-stone-700">
               <input v-model="form.free_shipping" type="checkbox" class="rounded" />
               <span>仅看包邮</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-stone-700">
+              <input v-model="form.exclude_pickup_only" type="checkbox" class="rounded" />
+              <span>过滤仅限自提 / 不邮寄</span>
             </label>
           </div>
 

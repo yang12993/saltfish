@@ -24,6 +24,7 @@ _SAFE_JSON_DEFAULTS: tuple[tuple[str, str, Any], ...] = (
     ("market_json", "market", {}),
     ("seller_profile_json", "seller_profile", {}),
     ("local_images_json", "local_images", []),
+    ("ocr_summary_json", "ocr_summary", {}),
 )
 
 
@@ -134,6 +135,12 @@ class Database:
                     last_notified_date TEXT NOT NULL DEFAULT '',
                     state_fingerprint TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS maintenance_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
 
@@ -151,6 +158,8 @@ class Database:
                 ("followup_status", "TEXT NOT NULL DEFAULT 'to_contact'"),
                 ("user_note", "TEXT NOT NULL DEFAULT ''"),
                 ("notified_at", "TEXT NOT NULL DEFAULT ''"),
+                ("ocr_summary_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("availability_checked_at", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def}")
@@ -164,6 +173,32 @@ class Database:
             ).fetchone()
             return row is not None
 
+    def should_recheck_price_drop(
+        self,
+        task_id: str,
+        item_id: str,
+        new_price: float | None,
+        min_price: float | None = None,
+        max_price: float | None = None,
+    ) -> bool:
+        """Return True if an item previously filtered for price_above_max now fits the task budget."""
+        if new_price is None:
+            return False
+        if min_price is not None and new_price < min_price:
+            return False
+        if max_price is not None and new_price > max_price:
+            return False
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status, filter_reason FROM items WHERE task_id = ? AND item_id = ?",
+                (str(task_id), str(item_id)),
+            ).fetchone()
+        if not row or row["status"] != "filtered_out":
+            return False
+        reason = str(row["filter_reason"] or "")
+        return reason.startswith("price_above_max:") or reason.startswith("detail_price_above_max:")
+
     def upsert_item(
         self,
         *,
@@ -175,6 +210,7 @@ class Database:
         market: dict[str, Any] | None = None,
         seller_profile: dict[str, Any] | None = None,
         local_images: list[str] | None = None,
+        ocr_summary: dict[str, Any] | None = None,
     ) -> None:
         """Insert or update an item record."""
         now = _utc_now_iso()
@@ -183,6 +219,7 @@ class Database:
         market_json = json.dumps(market or {}, ensure_ascii=False)
         seller_profile_json = json.dumps(seller_profile or {}, ensure_ascii=False)
         images_json = json.dumps(local_images or [], ensure_ascii=False)
+        ocr_json = json.dumps(ocr_summary or {}, ensure_ascii=False)
 
         with self._connect() as conn:
             conn.execute(
@@ -191,8 +228,9 @@ class Database:
                     item_id, task_id, title, price, price_raw, city,
                     seller_id, seller_nick, seller_tags_json, item_url, cover_url,
                     first_seen_at, last_seen_at, status, filter_reason,
-                    detail_json, market_json, seller_profile_json, local_images_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    detail_json, market_json, seller_profile_json, local_images_json,
+                    ocr_summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
                     title = excluded.title,
                     price = excluded.price,
@@ -209,7 +247,8 @@ class Database:
                     detail_json = excluded.detail_json,
                     market_json = excluded.market_json,
                     seller_profile_json = excluded.seller_profile_json,
-                    local_images_json = excluded.local_images_json
+                    local_images_json = excluded.local_images_json,
+                    ocr_summary_json = excluded.ocr_summary_json
                 """,
                 (
                     str(item["item_id"]),
@@ -231,6 +270,7 @@ class Database:
                     market_json,
                     seller_profile_json,
                     images_json,
+                    ocr_json,
                 ),
             )
 
@@ -265,6 +305,42 @@ class Database:
                     WHERE item_id = ?
                     """,
                     (decision, reason, score, now, item_id),
+                )
+            return cur.rowcount
+
+    def save_item_scripts(
+        self,
+        item_id: str,
+        *,
+        inquiry_script: str = "",
+        bargain_script: str = "",
+        task_id: str | None = None,
+    ) -> int:
+        """Persist inquiry/bargain scripts for an item without marking it notified."""
+        inq = inquiry_script.strip()
+        barg = bargain_script.strip()
+        if not inq and not barg:
+            return 0
+        with self._connect() as conn:
+            if task_id:
+                cur = conn.execute(
+                    """
+                    UPDATE items
+                    SET inquiry_script = CASE WHEN ? != '' THEN ? ELSE inquiry_script END,
+                        bargain_script = CASE WHEN ? != '' THEN ? ELSE bargain_script END
+                    WHERE item_id = ? AND task_id = ?
+                    """,
+                    (inq, inq, barg, barg, item_id, task_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE items
+                    SET inquiry_script = CASE WHEN ? != '' THEN ? ELSE inquiry_script END,
+                        bargain_script = CASE WHEN ? != '' THEN ? ELSE bargain_script END
+                    WHERE item_id = ?
+                    """,
+                    (inq, inq, barg, barg, item_id),
                 )
             return cur.rowcount
 
@@ -347,6 +423,7 @@ class Database:
         statuses: list[str] | None = None,
         task_id: str | None = None,
         followup_status: str | None = None,
+        exclude_followup_statuses: list[str] | None = None,
         search: str = "",
         sort_by: str = "latest",
         limit: int = 50,
@@ -366,6 +443,10 @@ class Database:
         if followup_status:
             clauses.append("followup_status = ?")
             params.append(followup_status)
+        if exclude_followup_statuses:
+            placeholders = ", ".join("?" for _ in exclude_followup_statuses)
+            clauses.append(f"followup_status NOT IN ({placeholders})")
+            params.extend(exclude_followup_statuses)
         cleaned_q = search.strip()
         if cleaned_q:
             like = f"%{cleaned_q}%"
@@ -503,6 +584,10 @@ class Database:
                 task_params,
             ).fetchone()
             counts["pending_review"] = int(pending_row[0]) if pending_row else 0
+            counts["active_total"] = max(
+                0,
+                counts["recommended_total"] - counts.get("expired", 0) - counts.get("dismissed", 0),
+            )
         return counts
 
     def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -848,14 +933,36 @@ class Database:
                 )
             return cur.rowcount
 
+    def update_ocr_summary(
+        self,
+        item_id: str,
+        ocr_summary: dict[str, Any],
+        *,
+        task_id: str | None = None,
+    ) -> int:
+        payload = json.dumps(ocr_summary or {}, ensure_ascii=False)
+        with self._connect() as conn:
+            if task_id:
+                cur = conn.execute(
+                    "UPDATE items SET ocr_summary_json = ? WHERE item_id = ? AND task_id = ?",
+                    (payload, str(item_id), str(task_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE items SET ocr_summary_json = ? WHERE item_id = ?",
+                    (payload, str(item_id)),
+                )
+            return cur.rowcount
+
     def list_protected_image_paths(self) -> list[str]:
-        """Return all local image paths belonging to approved/notified/pending_review items."""
+        """Return all local image paths belonging to active approved/notified/pending_review items."""
         paths: list[str] = []
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT local_images_json FROM items
                 WHERE status IN ('approved', 'notified', 'pending_review')
+                  AND followup_status NOT IN ('expired', 'dismissed')
                   AND local_images_json IS NOT NULL
                   AND local_images_json != ''
                 """
@@ -870,3 +977,120 @@ class Database:
                     if isinstance(entry, str) and entry.strip():
                         paths.append(entry.strip())
         return paths
+
+    def list_active_deals_for_availability_check(
+        self,
+        *,
+        limit: int = 15,
+        min_recheck_hours: float = 4.0,
+        now_dt: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return active recommended items due for live sold/off-shelf verification, oldest-checked first."""
+        ref = now_dt or datetime.now(timezone.utc).astimezone()
+        cutoff = ref - timedelta(hours=max(0.0, float(min_recheck_hours)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM items
+                WHERE status IN ('notified', 'approved')
+                  AND followup_status IN ('to_contact', 'chatted', 'bargaining')
+                ORDER BY
+                    CASE WHEN availability_checked_at = '' THEN 0 ELSE 1 END ASC,
+                    availability_checked_at ASC,
+                    last_seen_at DESC
+                """
+            ).fetchall()
+
+        selected: list[dict[str, Any]] = []
+        for row in rows:
+            checked_raw = str(row["availability_checked_at"] or "").strip()
+            if checked_raw and min_recheck_hours > 0:
+                try:
+                    checked_dt = datetime.fromisoformat(checked_raw)
+                    if checked_dt.tzinfo is None:
+                        checked_dt = checked_dt.replace(tzinfo=ref.tzinfo)
+                    if checked_dt > cutoff:
+                        continue
+                except ValueError:
+                    pass
+            selected.append(_decode_item_row(row))
+            if len(selected) >= max(1, int(limit)):
+                break
+        return selected
+
+    def record_availability_check(
+        self,
+        item_id: str,
+        *,
+        available: bool,
+        reason: str = "",
+        task_id: str | None = None,
+        checked_at: str | None = None,
+    ) -> int:
+        """Persist live availability verification timestamp and auto-expire sold items."""
+        ts = checked_at or _utc_now_iso()
+        with self._connect() as conn:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT task_id, detail_json FROM items WHERE item_id = ? AND task_id = ?",
+                    (str(item_id), str(task_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT task_id, detail_json FROM items WHERE item_id = ?",
+                    (str(item_id),),
+                ).fetchall()
+
+            updated = 0
+            for row in rows:
+                if available:
+                    cur = conn.execute(
+                        "UPDATE items SET availability_checked_at = ? WHERE item_id = ? AND task_id = ?",
+                        (ts, str(item_id), row["task_id"]),
+                    )
+                else:
+                    try:
+                        detail = json.loads(row["detail_json"] or "{}")
+                        if not isinstance(detail, dict):
+                            detail = {}
+                    except Exception:
+                        detail = {}
+                    detail["is_available"] = False
+                    detail["unavailable_reason"] = str(reason or "sold_or_offshelf")
+                    cur = conn.execute(
+                        """
+                        UPDATE items
+                        SET followup_status = 'expired',
+                            availability_checked_at = ?,
+                            detail_json = ?
+                        WHERE item_id = ? AND task_id = ?
+                        """,
+                        (ts, json.dumps(detail, ensure_ascii=False), str(item_id), row["task_id"]),
+                    )
+                updated += cur.rowcount
+            return updated
+
+    def get_maintenance_state(self, key: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM maintenance_state WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        return str(row["value"]) if row else ""
+
+    def set_maintenance_state(
+        self,
+        key: str,
+        value: str,
+        *,
+        updated_at: str | None = None,
+    ) -> None:
+        ts = updated_at or _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO maintenance_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (str(key), str(value), ts),
+            )

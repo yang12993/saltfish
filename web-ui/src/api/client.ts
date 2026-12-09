@@ -47,6 +47,33 @@ export interface SellerSummary {
   }>;
 }
 
+export interface OcrSummary {
+  enabled?: boolean;
+  engine_available?: boolean;
+  profile?: string;
+  scanned_count?: number;
+  matched_reports?: Array<{
+    image_index: number;
+    image_name: string;
+    report_type: string;
+    overall_verdict?: string;
+    anomalies?: Array<{ part: string; detail: string; severity: 'hard' | 'soft' }>;
+  }>;
+  model?: string;
+  capacity?: string;
+  region?: string;
+  lock_status?: string;
+  battery_health_pct?: number | null;
+  battery_replaced?: boolean;
+  overall_verdict?: string;
+  anomalies?: Array<{ part: string; detail: string; severity: 'hard' | 'soft' }>;
+  hard_reject?: boolean;
+  hard_reject_reasons?: string[];
+  soft_warnings?: string[];
+  provider?: string;
+  preprocessed?: boolean;
+}
+
 export interface DealItem {
   item_id: string;
   task_id: string;
@@ -77,6 +104,7 @@ export interface DealItem {
   notified_at: string;
   market_summary: MarketSummary;
   seller_summary: SellerSummary;
+  ocr_summary?: OcrSummary;
   detail?: {
     desc?: string;
     publish_time?: string;
@@ -123,6 +151,8 @@ export interface WatchTaskConfig {
   exclude_seller_tags: string[];
   cities: string[];
   max_pages: number | null;
+  ocr_profile?: string;
+  exclude_pickup_only?: boolean;
   ai_criteria: string;
 }
 
@@ -199,6 +229,9 @@ export interface SettingsPayload {
   accounts: { strategy: string; cooldown_sec: number };
   scraping: {
     max_pages_per_task: number;
+    adaptive_extra_pages?: number;
+    adaptive_page_new_ratio?: number;
+    recheck_price_drops?: boolean;
     max_detail_per_task: number;
     high_value_burst_extra?: number;
     max_detail_requests_per_task?: number;
@@ -217,6 +250,7 @@ export interface SettingsPayload {
     no_proxy: boolean;
     wecom_scripts_mode: 'inline' | 'split' | 'log_only';
     verify_available_before_notify?: boolean;
+    min_notify_score?: number;
     wecom_bound?: boolean;
     wecom_source?: string;
     wecom_masked_url?: string;
@@ -232,6 +266,27 @@ export interface SettingsPayload {
     file_count?: number;
     total_bytes?: number;
     total_mb?: number;
+  };
+  ocr?: {
+    enabled: boolean;
+    auto_filter_hard_defects: boolean;
+    strict_camera_defect: boolean;
+    max_images_to_scan: number;
+    device?: 'auto' | 'gpu' | 'cpu';
+    preprocess_images?: boolean;
+    runtime?: {
+      loaded: boolean;
+      provider: string;
+      is_gpu: boolean;
+      available_providers: string[];
+    };
+  };
+  maintenance?: {
+    auto_prune_sold_on_scan: boolean;
+    sold_check_interval_hours: number;
+    sold_check_batch_size: number;
+    cleanup_expired_images: boolean;
+    last_sold_prune_at?: string;
   };
 }
 
@@ -347,6 +402,13 @@ export const api = {
       total_image_count: number;
     }>(`/api/deals/${encodeURIComponent(itemId)}/sync-images${qs}`, { method: 'POST' });
   },
+  runDealOcr: (itemId: string, taskId?: string) => {
+    const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : '';
+    return request<{ ok: boolean; ocr_summary: OcrSummary }>(
+      `/api/deals/${encodeURIComponent(itemId)}/run-ocr${qs}`,
+      { method: 'POST' },
+    );
+  },
 
   // Tasks
   getTasks: () => request<{ tasks: WatchTaskConfig[] }>('/api/tasks'),
@@ -415,6 +477,8 @@ export const api = {
   getRunStatus: () => request<RunStatusResponse>('/api/runs/status'),
   triggerScan: (payload: { task_id?: string | null; guest?: boolean; dry_run?: boolean }) =>
     request<RunStatusResponse>('/api/runs/scan', { method: 'POST', body: JSON.stringify(payload) }),
+  triggerPruneSold: (payload: { limit?: number | null; force?: boolean; dry_run?: boolean }) =>
+    request<RunStatusResponse>('/api/runs/prune-sold', { method: 'POST', body: JSON.stringify(payload) }),
   getRunHistory: () => request<{ runs: RunHistoryRow[] }>('/api/runs/history'),
   getDecisions: () => request<{ decisions: DecisionRecord[] }>('/api/runs/decisions'),
 

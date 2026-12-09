@@ -38,9 +38,28 @@ async function saveRuntimeSettings() {
         no_proxy: settings.value.notification.no_proxy,
         wecom_scripts_mode: settings.value.notification.wecom_scripts_mode,
         verify_available_before_notify: settings.value.notification.verify_available_before_notify,
+        min_notify_score: settings.value.notification.min_notify_score ?? 8,
       },
       storage: settings.value.storage
         ? { candidate_retention_days: settings.value.storage.candidate_retention_days }
+        : undefined,
+      ocr: settings.value.ocr
+        ? {
+            enabled: settings.value.ocr.enabled,
+            auto_filter_hard_defects: settings.value.ocr.auto_filter_hard_defects,
+            strict_camera_defect: settings.value.ocr.strict_camera_defect,
+            max_images_to_scan: settings.value.ocr.max_images_to_scan,
+            device: settings.value.ocr.device ?? 'auto',
+            preprocess_images: settings.value.ocr.preprocess_images ?? true,
+          }
+        : undefined,
+      maintenance: settings.value.maintenance
+        ? {
+            auto_prune_sold_on_scan: settings.value.maintenance.auto_prune_sold_on_scan,
+            sold_check_interval_hours: settings.value.maintenance.sold_check_interval_hours,
+            sold_check_batch_size: settings.value.maintenance.sold_check_batch_size,
+            cleanup_expired_images: settings.value.maintenance.cleanup_expired_images,
+          }
         : undefined,
     });
     settings.value = res.settings;
@@ -211,7 +230,7 @@ onMounted(loadSettings);
           </div>
         </div>
 
-        <div class="flex flex-wrap gap-5 pt-1">
+        <div class="flex flex-wrap gap-5 pt-1 items-center">
           <label class="inline-flex items-center gap-2 text-xs text-stone-700">
             <input v-model="settings.notification.windows_toast" type="checkbox" class="rounded" />
             <span>开启 Windows 桌面右下角 Toast 弹窗</span>
@@ -224,6 +243,16 @@ onMounted(loadSettings);
             <input v-model="settings.notification.verify_available_before_notify" type="checkbox" class="rounded" />
             <span>推送通知前实时复核商品是否在售（防止审阅期间被秒拍）</span>
           </label>
+          <div class="inline-flex items-center gap-2 text-xs text-stone-700">
+            <span>企微与弹窗最低推送评分（0=不限）</span>
+            <input
+              v-model.number="settings.notification.min_notify_score"
+              type="number"
+              min="0"
+              max="10"
+              class="w-16 rounded-lg border border-stone-300 px-2 py-1 text-xs"
+            />
+          </div>
         </div>
       </section>
 
@@ -271,6 +300,92 @@ onMounted(loadSettings);
           <div v-if="settings.storage">
             <label class="block text-stone-600 mb-1">淘汰品图片缓存保留天数（0=不清理）</label>
             <input v-model.number="settings.storage.candidate_retention_days" type="number" min="0" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-stone-600 mb-1">默认保底抓取页数</label>
+            <input v-model.number="settings.scraping.max_pages_per_task" type="number" min="1" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-stone-600 mb-1">高峰/隔夜弹性加翻页数上限</label>
+            <input v-model.number="settings.scraping.adaptive_extra_pages" type="number" min="0" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-stone-600 mb-1">弹性扩页新商品占比阈值 (0~1)</label>
+            <input v-model.number="settings.scraping.adaptive_page_new_ratio" type="number" min="0" max="1" step="0.05" class="w-full rounded-xl border border-stone-300 px-3 py-2" />
+          </div>
+          <div class="flex items-end pb-1">
+            <label class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <input v-model="settings.scraping.recheck_price_drops" type="checkbox" class="rounded" />
+              <span>降价回捞（超预算旧商品降价入区后自动重审）</span>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="settings.maintenance" class="pt-3 border-t border-stone-100 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-stone-700">已售/下架推荐商品自动清理</span>
+            <span v-if="settings.maintenance.last_sold_prune_at" class="text-[11px] text-stone-500">
+              上次巡检：{{ settings.maintenance.last_sold_prune_at }}
+            </span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-center">
+            <label class="inline-flex items-center gap-2 text-stone-700">
+              <input v-model="settings.maintenance.auto_prune_sold_on_scan" type="checkbox" class="rounded" />
+              <span>随定时扫描自动分批巡检已售商品</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-stone-700">
+              <input v-model="settings.maintenance.cleanup_expired_images" type="checkbox" class="rounded" />
+              <span>确认已售时自动释放本地图片缓存</span>
+            </label>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block text-stone-600 mb-1">巡检冷却(小时)</label>
+                <input v-model.number="settings.maintenance.sold_check_interval_hours" type="number" min="0" step="0.5" class="w-full rounded-xl border border-stone-300 px-2.5 py-1.5" />
+              </div>
+              <div>
+                <label class="block text-stone-600 mb-1">单批上限(件)</label>
+                <input v-model.number="settings.maintenance.sold_check_batch_size" type="number" min="1" class="w-full rounded-xl border border-stone-300 px-2.5 py-1.5" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="settings.ocr" class="pt-3 border-t border-stone-100 space-y-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-semibold text-stone-700">本地 OCR 验机报告解析 (RapidOCR / ONNX)</span>
+            <span
+              v-if="settings.ocr.runtime?.provider"
+              class="text-[10px] px-2 py-0.5 rounded-full font-mono"
+              :class="settings.ocr.runtime.is_gpu ? 'bg-emerald-50 text-emerald-700' : 'bg-stone-100 text-stone-600'"
+            >
+              当前引擎: {{ settings.ocr.runtime.provider }}{{ settings.ocr.runtime.is_gpu ? ' (GPU)' : ' (CPU)' }}
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-5 items-center">
+            <label class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <input v-model="settings.ocr.enabled" type="checkbox" class="rounded" />
+              <span>启用本地 OCR 解析（仅对配置了 ocr_profile 的任务生效）</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <input v-model="settings.ocr.auto_filter_hard_defects" type="checkbox" class="rounded" />
+              <span>命中硬伤红线时自动拦截（换屏/国行/有锁/主板指纹异常）</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <input v-model="settings.ocr.strict_camera_defect" type="checkbox" class="rounded" />
+              <span>严格模式：前后摄像头异常/生产日期异常也直接硬拦截</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <input v-model="settings.ocr.preprocess_images" type="checkbox" class="rounded" />
+              <span>自适应图像预处理（EXIF 校正 / 缩放 / 暗光与失焦增强）</span>
+            </label>
+            <div class="inline-flex items-center gap-2 text-xs text-stone-700">
+              <span>推理设备</span>
+              <select v-model="settings.ocr.device" class="rounded-lg border border-stone-300 px-2 py-1 text-xs">
+                <option value="auto">auto（优先 GPU，自动降级 CPU）</option>
+                <option value="gpu">gpu（优先 CUDA / DirectML）</option>
+                <option value="cpu">cpu（强制 CPU）</option>
+              </select>
+            </div>
           </div>
         </div>
 

@@ -51,6 +51,23 @@ def _resolve_notif_item_id(item_id: str, url: str) -> str:
     return match.group(1) if match else ""
 
 
+def _resolve_effective_score(
+    explicit_score: int | None,
+    item_id: str,
+    db: Database,
+    marks_score_map: dict[str, int] | None = None,
+) -> int | None:
+    if explicit_score is not None:
+        return int(explicit_score)
+    if item_id and marks_score_map and item_id in marks_score_map:
+        return int(marks_score_map[item_id])
+    if item_id:
+        row = db.get_item(item_id)
+        if row and row.get("agent_score") is not None:
+            return int(row["agent_score"])
+    return None
+
+
 def _configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -155,6 +172,28 @@ def _cmd_notify(
 ) -> int:
     app_config, db = _load_runtime(root_dir)
     resolved_item_id = _resolve_notif_item_id(item_id, url)
+    min_score = int(app_config.notification.min_notify_score)
+    eff_score = _resolve_effective_score(score, resolved_item_id, db) if not alert else score
+    if not alert and min_score > 0 and eff_score is not None and eff_score < min_score:
+        if not dry_run and resolved_item_id and (inquiry_script.strip() or bargain_script.strip()):
+            db.save_item_scripts(
+                resolved_item_id,
+                inquiry_script=inquiry_script,
+                bargain_script=bargain_script,
+            )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "skipped_low_score": True,
+                    "item_id": resolved_item_id,
+                    "score": eff_score,
+                    "min_notify_score": min_score,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
     if not dry_run and not alert and resolved_item_id:
         row = db.get_item(resolved_item_id)
         if row and (row.get("followup_status") == "expired" or (row.get("detail") or {}).get("is_available") is False):
@@ -252,6 +291,7 @@ def _cmd_apply(
     notify_results: list[dict[str, Any]] = []
     errors: list[str] = []
 
+    marks_score_map: dict[str, int] = {}
     for entry in payload.get("marks") or []:
         if not isinstance(entry, dict):
             errors.append("Invalid mark entry (expected object)")
@@ -265,6 +305,8 @@ def _cmd_apply(
         if not item_id or decision not in ("approved", "rejected"):
             errors.append(f"Invalid mark entry: item_id={item_id!r}, decision={decision!r}")
             continue
+        if score is not None:
+            marks_score_map[item_id] = score
         updated = 0 if dry_run else db.mark_decision(item_id, decision, reason, score=score, task_id=task_id)
         marks_results.append(
             {"item_id": item_id, "decision": decision, "updated": updated, "dry_run": dry_run}
@@ -287,6 +329,8 @@ def _cmd_apply(
     wecom_url, _ = load_wecom_bot_url(app_config)
     notifications_raw = payload.get("notifications") or []
     skipped_unavailable: list[dict[str, Any]] = []
+    skipped_low_score: list[dict[str, Any]] = []
+    min_notify_score = int(app_config.notification.min_notify_score)
 
     pre_unavailable: dict[str, str] = {}
     if not dry_run:
@@ -295,6 +339,15 @@ def _cmd_apply(
             if not isinstance(entry, dict) or bool(entry.get("alert", False)):
                 continue
             eid = _resolve_notif_item_id(str(entry.get("item_id") or ""), str(entry.get("url") or ""))
+            entry_score_raw = entry.get("score")
+            eff_score = _resolve_effective_score(
+                int(entry_score_raw) if entry_score_raw is not None else None,
+                eid,
+                db,
+                marks_score_map,
+            )
+            if min_notify_score > 0 and eff_score is not None and eff_score < min_notify_score:
+                continue
             if not eid:
                 continue
             row = db.get_item(eid)
@@ -335,6 +388,23 @@ def _cmd_apply(
         bargain_script = str(entry.get("bargain_script") or "").strip()
         if not title or not message:
             errors.append(f"Invalid notification entry (missing title/message): item_id={item_id!r}")
+            continue
+        eff_score = _resolve_effective_score(score, resolved_eid, db, marks_score_map) if not alert else score
+        if not alert and min_notify_score > 0 and eff_score is not None and eff_score < min_notify_score:
+            if not dry_run and resolved_eid and (inquiry_script or bargain_script):
+                db.save_item_scripts(
+                    resolved_eid,
+                    inquiry_script=inquiry_script,
+                    bargain_script=bargain_script,
+                )
+            skipped_low_score.append(
+                {
+                    "item_id": resolved_eid or item_id,
+                    "title": title,
+                    "score": eff_score,
+                    "min_notify_score": min_notify_score,
+                }
+            )
             continue
         if not dry_run and not alert and resolved_eid and resolved_eid in pre_unavailable:
             reason = pre_unavailable[resolved_eid]
@@ -396,10 +466,12 @@ def _cmd_apply(
                 "blacklist_added": len(blacklist_results),
                 "notifications_sent": len(notify_results),
                 "notifications_skipped_unavailable": len(skipped_unavailable),
+                "notifications_skipped_low_score": len(skipped_low_score),
                 "marks": marks_results,
                 "blacklist": blacklist_results,
                 "notifications": notify_results,
                 "skipped_unavailable": skipped_unavailable,
+                "skipped_low_score": skipped_low_score,
                 "archived_to": archived_to,
                 "errors": errors,
             },
@@ -719,6 +791,17 @@ def build_parser() -> argparse.ArgumentParser:
     cl_p.add_argument("--days", type=int, default=None, help="Retention days (defaults to config.yaml storage.candidate_retention_days)")
     cl_p.add_argument("--dry-run", action="store_true", help="Preview freed space without deleting files")
 
+    ps_p = sub.add_parser("prune-sold", help="Check active recommended deals and archive sold/off-shelf items")
+    ps_p.add_argument("--limit", type=int, default=None, help="Max active items to check in this batch")
+    ps_p.add_argument("--force", action="store_true", help="Bypass sold_check_interval_hours cooldown")
+    ps_p.add_argument("--dry-run", action="store_true", help="Preview without updating DB or deleting images")
+
+    ocr_p = sub.add_parser("ocr-check", help="Run local OCR inspection on cached item images")
+    ocr_grp = ocr_p.add_mutually_exclusive_group(required=True)
+    ocr_grp.add_argument("--item-id", default=None, help="Single item ID to inspect")
+    ocr_grp.add_argument("--all-recommended", action="store_true", help="Backfill OCR summary for all recommended items")
+    ocr_p.add_argument("--profile", default="apple_phone", help="OCR profile override (default apple_phone)")
+
     web_p = sub.add_parser("web", help="Start local Web portal & admin console (or manage password)")
     web_p.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for LAN mobile access)")
     web_p.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
@@ -777,6 +860,79 @@ def main(argv: list[str] | None = None) -> int:
         app_config, db = _load_runtime(root_dir)
         result = cleanup_old_candidates(app_config, db, retention_days=args.days, dry_run=args.dry_run)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "prune-sold":
+        from saltfish.sold_pruner import prune_sold_deals
+
+        app_config, db = _load_runtime(root_dir)
+        result = prune_sold_deals(
+            app_config,
+            db,
+            limit=args.limit,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "ocr-check":
+        from saltfish.ocr_inspector import analyze_item_images_ocr
+        from saltfish.web.routers.deals import resolve_local_image_paths
+
+        app_config, db = _load_runtime(root_dir)
+        task_map: dict[str, Any] = {}
+        try:
+            task_map = {t.id: t for t in load_watchlist(root_dir / "watchlist.yaml")}
+        except Exception:
+            pass
+
+        if args.item_id:
+            row = db.get_item(args.item_id)
+            if row is None:
+                print(json.dumps({"ok": False, "error": f"Item not found: {args.item_id}"}, ensure_ascii=False))
+                return 1
+            t_cfg = task_map.get(row["task_id"])
+            profile = (t_cfg.ocr_profile if t_cfg and t_cfg.ocr_profile else args.profile) or "apple_phone"
+            ex_words = t_cfg.exclude_words if t_cfg else []
+            resolved_imgs = resolve_local_image_paths(row.get("local_images") or [], app_config.storage.candidates_dir)
+            ocr_res = analyze_item_images_ocr(
+                resolved_imgs,
+                ocr_profile=profile,
+                task_exclude_words=ex_words,
+                auto_filter_hard_defects=False,
+                strict_camera_defect=app_config.ocr.strict_camera_defect,
+                max_images=app_config.ocr.max_images_to_scan,
+                device=app_config.ocr.device,
+                preprocess_images=app_config.ocr.preprocess_images,
+            )
+            db.update_ocr_summary(row["item_id"], ocr_res, task_id=row["task_id"])
+            print(json.dumps({"ok": True, "item_id": row["item_id"], "ocr_summary": ocr_res}, ensure_ascii=False, indent=2))
+            return 0
+
+        rows, _ = db.list_items(statuses=["notified", "approved"], limit=200)
+        processed = 0
+        flagged: list[dict[str, Any]] = []
+        for row in rows:
+            t_cfg = task_map.get(row["task_id"])
+            profile = (t_cfg.ocr_profile if t_cfg and t_cfg.ocr_profile else args.profile) or "apple_phone"
+            ex_words = t_cfg.exclude_words if t_cfg else []
+            resolved_imgs = resolve_local_image_paths(row.get("local_images") or [], app_config.storage.candidates_dir)
+            if not resolved_imgs:
+                continue
+            ocr_res = analyze_item_images_ocr(
+                resolved_imgs,
+                ocr_profile=profile,
+                task_exclude_words=ex_words,
+                auto_filter_hard_defects=False,
+                strict_camera_defect=app_config.ocr.strict_camera_defect,
+                max_images=app_config.ocr.max_images_to_scan,
+                device=app_config.ocr.device,
+                preprocess_images=app_config.ocr.preprocess_images,
+            )
+            db.update_ocr_summary(row["item_id"], ocr_res, task_id=row["task_id"])
+            processed += 1
+            if ocr_res.get("hard_reject"):
+                flagged.append({"item_id": row["item_id"], "reasons": ocr_res.get("hard_reject_reasons")})
+        print(json.dumps({"ok": True, "processed": processed, "flagged_count": len(flagged), "flagged": flagged}, ensure_ascii=False, indent=2))
         return 0
     if args.command == "web":
         return _cmd_web(root_dir, args)

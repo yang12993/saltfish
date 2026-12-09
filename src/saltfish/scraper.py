@@ -25,6 +25,7 @@ from saltfish.filters import (
 from saltfish.guard import FailureGuard, compute_state_fingerprint
 from saltfish.market import build_market_reference, rank_stage1_candidates
 from saltfish.notifier import clean_desktop_link
+from saltfish.ocr_inspector import analyze_item_images_ocr
 from saltfish.parser import (
     calculate_reputation,
     detect_mtop_block,
@@ -539,10 +540,24 @@ def _write_candidate_reports(
     if task_stats:
         for st in task_stats:
             if st.get("stage1_passed", 0) > 0:
+                ocr_part = ""
+                if st.get("ocr_scanned_items", 0) > 0:
+                    prov = st.get("ocr_provider") or "auto"
+                    ocr_part = (
+                        f"；OCR 扫描 {st['ocr_scanned_items']} 件"
+                        f"（命中验机图 {st.get('ocr_matched_reports', 0)} 件，"
+                        f"硬伤拦截 {st.get('ocr_hard_rejected', 0)} 件，引擎 {prov}）"
+                    )
+                extra_parts: list[str] = []
+                if st.get("adaptive_pages_used"):
+                    extra_parts.append(f"弹性加翻 +{st['adaptive_pages_used']} 页(共{st.get('pages_fetched', 0)}页)")
+                if st.get("price_drop_rechecked"):
+                    extra_parts.append(f"降价回捞 {st['price_drop_rechecked']} 件")
+                extra_note = f"；{'，'.join(extra_parts)}" if extra_parts else ""
                 lines.append(
                     f"- 任务 `{st['task_id']}`：初筛通过 {st['stage1_passed']} 件 → 详查请求 {st['detail_requests']} 次，"
                     f"详情拦截 {st['detail_filtered']} 件，有效候选 {st['candidates']} 件"
-                    f"（高价值追加 {st['burst_used']} 件），留待下轮 {st['overflow_count']} 件。"
+                    f"（高价值追加 {st['burst_used']} 件），留待下轮 {st['overflow_count']} 件{extra_note}{ocr_part}。"
                 )
         lines.append("")
 
@@ -640,6 +655,48 @@ def _write_candidate_reports(
                 ]
             )
 
+        ocr_sum = c.get("ocr_summary") or {}
+        if ocr_sum.get("matched_reports"):
+            rep_labels = ", ".join(
+                f"第{r.get('image_index')}张({r.get('report_type')})"
+                for r in ocr_sum["matched_reports"]
+            )
+            batt_str = (
+                f"{ocr_sum['battery_health_pct']}%"
+                if ocr_sum.get("battery_health_pct") is not None
+                else ("疑似已更换" if ocr_sum.get("battery_replaced") else "-")
+            )
+            prov_tag = f" | **引擎**: `{ocr_sum['provider']}`" if ocr_sum.get("provider") else ""
+            lines.extend(
+                [
+                    "### 本地 OCR 验机/系统截图解析",
+                    f"- **命中截图**: {rep_labels} | **结论**: {ocr_sum.get('overall_verdict') or '-'}{prov_tag}",
+                    f"- **机型/容量/地区/网络锁**: {ocr_sum.get('model') or '-'} / {ocr_sum.get('capacity') or '-'} / {ocr_sum.get('region') or '-'} / {ocr_sum.get('lock_status') or '-'} | **电池**: {batt_str}",
+                ]
+            )
+            if ocr_sum.get("hard_reject_reasons"):
+                lines.append(f"- **硬伤告警**: {'；'.join(ocr_sum['hard_reject_reasons'])}")
+            if ocr_sum.get("soft_warnings"):
+                lines.append(f"- **风险提示**: {'；'.join(ocr_sum['soft_warnings'])}")
+            lines.append("")
+        elif ocr_sum.get("scanned_count", 0) > 0:
+            prov_str = ocr_sum.get("provider") or "RapidOCR"
+            lines.extend(
+                [
+                    "### 本地 OCR 验机/系统截图解析",
+                    f"- **扫描状态**: 已扫描 {ocr_sum['scanned_count']} 张本地图（引擎: `{prov_str}`），未检出爱思/沙漏/关于本机/电池系统截图。",
+                    "",
+                ]
+            )
+        elif ocr_sum.get("enabled") and ocr_sum.get("engine_available") is False:
+            lines.extend(
+                [
+                    "### 本地 OCR 验机/系统截图解析",
+                    "- **扫描状态**: OCR 引擎未就绪（已安全降级跳过，请检查 rapidocr / onnxruntime 依赖）。",
+                    "",
+                ]
+            )
+
         local_images = c.get("local_images") or []
         total_images = len(c.get("images") or []) or len(local_images)
         lines.extend(
@@ -682,6 +739,58 @@ def _write_candidate_reports(
 
     md_path.write_text("\n".join(lines), encoding="utf-8")
     return json_path, md_path
+
+
+def _evaluate_page_novelty(
+    page_items: list[dict[str, Any]],
+    *,
+    task: WatchTask,
+    db: Database,
+    recheck_price_drops: bool,
+    seen_in_run: set[str],
+) -> tuple[int, int, float]:
+    """Count unseen or price-drop-eligible items on a search page without mutating seen_in_run."""
+    total = len(page_items)
+    if total == 0:
+        return 0, 0, 0.0
+    novel = 0
+    for item in page_items:
+        iid = str(item.get("item_id") or "").strip()
+        if not iid or iid in seen_in_run:
+            continue
+        if not db.is_seen(task.id, iid):
+            novel += 1
+        elif recheck_price_drops and db.should_recheck_price_drop(
+            task.id,
+            iid,
+            item.get("price"),
+            min_price=task.min_price,
+            max_price=task.max_price,
+        ):
+            novel += 1
+    return novel, total, (novel / total)
+
+
+def _empty_task_meta(task_id: str, **overrides: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "task_id": task_id,
+        "pages_fetched": 0,
+        "adaptive_pages_used": 0,
+        "price_drop_rechecked": 0,
+        "stage1_passed": 0,
+        "detail_requests": 0,
+        "detail_filtered": 0,
+        "candidates": 0,
+        "burst_used": 0,
+        "overflow_count": 0,
+        "overflow_items": [],
+        "ocr_scanned_items": 0,
+        "ocr_matched_reports": 0,
+        "ocr_hard_rejected": 0,
+        "ocr_provider": "",
+    }
+    meta.update(overrides)
+    return meta
 
 
 def _scan_single_task_with_cdp(
@@ -765,12 +874,34 @@ def _scan_single_task_with_cdp(
 
     gate = check_page_gate(cdp) or next((detect_mtop_block(p) for p in search_payloads if detect_mtop_block(p)), None)
     if gate:
-        return [], 0, 0, gate, "应用搜索筛选时触发闲鱼登录或安全验证，已立即停止。"
+        return [], 0, 0, gate, "应用搜索筛选时触发闲鱼登录或安全验证，已立即停止。", _empty_task_meta(task.id)
 
-    # Step 3: Collect items across configured pages
-    max_pages = task.max_pages or app_config.scraping.max_pages_per_task
+    # Step 3: Collect items across configured pages (+ adaptive extra pages when page novelty is high)
+    base_pages = max(1, int(task.max_pages or app_config.scraping.max_pages_per_task))
+    extra_pages = max(0, int(app_config.scraping.adaptive_extra_pages))
+    max_total_pages = base_pages + extra_pages
+    novel_ratio_threshold = float(app_config.scraping.adaptive_page_new_ratio)
+    recheck_price_drops = bool(app_config.scraping.recheck_price_drops)
+
     all_extracted: list[dict[str, Any]] = []
-    for page_idx in range(1, max_pages + 1):
+    seen_during_paging: set[str] = set()
+    pages_fetched = 0
+    last_novel_count = 0
+    last_novel_ratio = 0.0
+
+    for page_idx in range(1, max_total_pages + 1):
+        if page_idx > base_pages:
+            if last_novel_count == 0 or last_novel_ratio < novel_ratio_threshold:
+                break
+            if log_callback is not None:
+                try:
+                    log_callback(
+                        f"[task:{task.id}] 第 {page_idx - 1} 页新商品占比 {last_novel_ratio:.0%} "
+                        f"≥ {novel_ratio_threshold:.0%}，触发弹性扩页抓取第 {page_idx} 页..."
+                    )
+                except Exception:
+                    pass
+
         if page_idx > 1:
             cdp.start_capture(("idlemtopsearch",))
             if not _advance_next_page(cdp):
@@ -782,7 +913,7 @@ def _scan_single_task_with_cdp(
                 None,
             )
             if gate:
-                return [], len(all_extracted), 0, gate, "翻页时触发登录或安全验证，已立即停止。"
+                return [], len(all_extracted), 0, gate, "翻页时触发登录或安全验证，已立即停止。", _empty_task_meta(task.id, pages_fetched=pages_fetched)
 
         page_items: list[dict[str, Any]] = []
         for payload in search_payloads:
@@ -791,6 +922,19 @@ def _scan_single_task_with_cdp(
             page_items = _dom_search_fallback(cdp)
         if not page_items:
             break
+
+        pages_fetched = page_idx
+        last_novel_count, _, last_novel_ratio = _evaluate_page_novelty(
+            page_items,
+            task=task,
+            db=db,
+            recheck_price_drops=recheck_price_drops,
+            seen_in_run=seen_during_paging,
+        )
+        for it in page_items:
+            iid = str(it.get("item_id") or "").strip()
+            if iid:
+                seen_during_paging.add(iid)
         all_extracted.extend(page_items)
 
     # Deduplicate inside same run
@@ -810,10 +954,20 @@ def _scan_single_task_with_cdp(
     historical_prices = db.load_recent_prices(task.keyword, days=app_config.scraping.price_history_days)
 
     filtered_out_count = 0
+    price_drop_rechecked = 0
     passing: list[dict[str, Any]] = []
     for item in deduped:
         if db.is_seen(task.id, item["item_id"]):
-            continue
+            if recheck_price_drops and db.should_recheck_price_drop(
+                task.id,
+                item["item_id"],
+                item.get("price"),
+                min_price=task.min_price,
+                max_price=task.max_price,
+            ):
+                price_drop_rechecked += 1
+            else:
+                continue
         blacklisted, bl_reason = db.is_blacklisted(
             item_id=item["item_id"],
             seller_id=item.get("seller_id"),
@@ -847,6 +1001,10 @@ def _scan_single_task_with_cdp(
     detail_requests = 0
     detail_filtered_count = 0
     burst_used = 0
+    ocr_scanned_items = 0
+    ocr_matched_reports = 0
+    ocr_hard_rejected = 0
+    ocr_provider = ""
 
     for rank_idx, entry in enumerate(ranked_passing):
         item = entry["item"]
@@ -877,16 +1035,22 @@ def _scan_single_task_with_cdp(
         detail_block = next((detect_mtop_block(p) for p in detail_payloads if detect_mtop_block(p)), None)
         gate = check_page_gate(cdp) or detail_block
         if gate:
-            meta_stats = {
-                "task_id": task.id,
-                "stage1_passed": len(ranked_passing),
-                "detail_requests": detail_requests,
-                "detail_filtered": detail_filtered_count,
-                "candidates": len(candidates),
-                "burst_used": burst_used,
-                "overflow_count": len(overflow_entries),
-                "overflow_items": [],
-            }
+            meta_stats = _empty_task_meta(
+                task.id,
+                pages_fetched=pages_fetched,
+                adaptive_pages_used=max(0, pages_fetched - base_pages),
+                price_drop_rechecked=price_drop_rechecked,
+                stage1_passed=len(ranked_passing),
+                detail_requests=detail_requests,
+                detail_filtered=detail_filtered_count,
+                candidates=len(candidates),
+                burst_used=burst_used,
+                overflow_count=len(overflow_entries),
+                ocr_scanned_items=ocr_scanned_items,
+                ocr_matched_reports=ocr_matched_reports,
+                ocr_hard_rejected=ocr_hard_rejected,
+                ocr_provider=ocr_provider,
+            )
             return candidates, len(deduped), filtered_out_count, gate, "访问商品详情时触发登录或安全验证，已立即停止。", meta_stats
 
         merged = extract_detail_info(detail_payloads[-1], item) if detail_payloads else _dom_detail_fallback(cdp, item)
@@ -939,6 +1103,50 @@ def _scan_single_task_with_cdp(
                 db.upsert_item(task_id=task.id, item=merged, status="filtered_out", filter_reason=f"blacklist:{bl_reason}")
             continue
 
+        local_images = _download_images(
+            merged.get("images") or [],
+            run_dir / item["item_id"],
+            app_config.scraping.max_images_per_item,
+            no_proxy=app_config.browser.no_proxy,
+            log_callback=log_callback,
+        )
+
+        ocr_summary: dict[str, Any] = {}
+        if app_config.ocr.enabled and task.ocr_profile and local_images:
+            ocr_summary = analyze_item_images_ocr(
+                local_images,
+                ocr_profile=task.ocr_profile,
+                task_exclude_words=task.exclude_words,
+                auto_filter_hard_defects=app_config.ocr.auto_filter_hard_defects,
+                strict_camera_defect=app_config.ocr.strict_camera_defect,
+                max_images=app_config.ocr.max_images_to_scan,
+                device=app_config.ocr.device,
+                preprocess_images=app_config.ocr.preprocess_images,
+                log_callback=log_callback,
+            )
+            if ocr_summary.get("scanned_count", 0) > 0:
+                ocr_scanned_items += 1
+            if ocr_summary.get("matched_reports"):
+                ocr_matched_reports += 1
+            if ocr_summary.get("provider"):
+                ocr_provider = str(ocr_summary["provider"])
+            if ocr_summary.get("hard_reject") and app_config.ocr.auto_filter_hard_defects:
+                ocr_hard_rejected += 1
+                filtered_out_count += 1
+                detail_filtered_count += 1
+                ocr_reason = "；".join(ocr_summary.get("hard_reject_reasons") or ["ocr_hard_defect"])
+                if not dry_run:
+                    db.upsert_item(
+                        task_id=task.id,
+                        item=merged,
+                        status="filtered_out",
+                        filter_reason=f"ocr_defect:{ocr_reason}",
+                        detail=merged,
+                        local_images=local_images,
+                        ocr_summary=ocr_summary,
+                    )
+                continue
+
         market_ref = build_market_reference(
             keyword=task.keyword,
             item_price=merged.get("price"),
@@ -978,16 +1186,10 @@ def _scan_single_task_with_cdp(
                     filter_reason="item_unavailable:seller_profile:已售",
                     detail=merged,
                     seller_profile=seller_profile,
+                    local_images=local_images,
+                    ocr_summary=ocr_summary,
                 )
             continue
-
-        local_images = _download_images(
-            merged.get("images") or [],
-            run_dir / item["item_id"],
-            app_config.scraping.max_images_per_item,
-            no_proxy=app_config.browser.no_proxy,
-            log_callback=log_callback,
-        )
 
         keyword_verdict: dict[str, Any] | None = None
         initial_status = "pending_review"
@@ -1014,6 +1216,7 @@ def _scan_single_task_with_cdp(
             "seller_profile": seller_profile,
             "keyword_verdict": keyword_verdict,
             "local_images": local_images,
+            "ocr_summary": ocr_summary,
             "priority_score": entry["priority_score"],
             "priority_reasons": entry["priority_reasons"],
             "is_high_value": is_hv,
@@ -1033,6 +1236,7 @@ def _scan_single_task_with_cdp(
                 market=market_ref,
                 seller_profile=seller_profile,
                 local_images=local_images,
+                ocr_summary=ocr_summary,
             )
             if keyword_verdict is not None:
                 db.mark_decision(
@@ -1056,16 +1260,23 @@ def _scan_single_task_with_cdp(
         }
         for ov in overflow_entries
     ]
-    meta_stats = {
-        "task_id": task.id,
-        "stage1_passed": len(ranked_passing),
-        "detail_requests": detail_requests,
-        "detail_filtered": detail_filtered_count,
-        "candidates": len(candidates),
-        "burst_used": burst_used,
-        "overflow_count": len(overflow_summary),
-        "overflow_items": overflow_summary,
-    }
+    meta_stats = _empty_task_meta(
+        task.id,
+        pages_fetched=pages_fetched,
+        adaptive_pages_used=max(0, pages_fetched - base_pages),
+        price_drop_rechecked=price_drop_rechecked,
+        stage1_passed=len(ranked_passing),
+        detail_requests=detail_requests,
+        detail_filtered=detail_filtered_count,
+        candidates=len(candidates),
+        burst_used=burst_used,
+        overflow_count=len(overflow_summary),
+        overflow_items=overflow_summary,
+        ocr_scanned_items=ocr_scanned_items,
+        ocr_matched_reports=ocr_matched_reports,
+        ocr_hard_rejected=ocr_hard_rejected,
+        ocr_provider=ocr_provider,
+    )
     return candidates, len(deduped), filtered_out_count, "ok", "", meta_stats
 
 
@@ -1098,11 +1309,19 @@ def run_scan(
         "tasks_total": len(enabled_tasks),
         "tasks_scanned": 0,
         "tasks_paused": 0,
+        "pages_fetched": 0,
+        "adaptive_pages_used": 0,
+        "price_drop_rechecked": 0,
         "items_seen_total": 0,
         "items_filtered_out": 0,
         "new_candidates": 0,
         "burst_candidates": 0,
         "overflow_count": 0,
+        "ocr_scanned_items": 0,
+        "ocr_matched_reports": 0,
+        "ocr_hard_rejected": 0,
+        "ocr_provider": "",
+        "sold_prune": {},
         "candidates_json": "",
         "candidates_md": "",
         "candidates": [],
@@ -1169,15 +1388,31 @@ def run_scan(
 
             summary["items_seen_total"] += seen_cnt
             summary["items_filtered_out"] += flt_cnt
+            summary["pages_fetched"] += int(task_meta.get("pages_fetched") or 0)
+            summary["adaptive_pages_used"] += int(task_meta.get("adaptive_pages_used") or 0)
+            summary["price_drop_rechecked"] += int(task_meta.get("price_drop_rechecked") or 0)
+            summary["ocr_scanned_items"] += int(task_meta.get("ocr_scanned_items") or 0)
+            summary["ocr_matched_reports"] += int(task_meta.get("ocr_matched_reports") or 0)
+            summary["ocr_hard_rejected"] += int(task_meta.get("ocr_hard_rejected") or 0)
+            if task_meta.get("ocr_provider"):
+                summary["ocr_provider"] = str(task_meta["ocr_provider"])
             all_candidates.extend(cands)
             all_overflow.extend(task_meta.get("overflow_items") or [])
             all_task_stats.append({k: v for k, v in task_meta.items() if k != "overflow_items"})
             burst_note = f"（含高价值追加 {task_meta.get('burst_used', 0)}）" if task_meta.get("burst_used") else ""
             overflow_note = f"，留待下轮={task_meta.get('overflow_count', 0)}" if task_meta.get("overflow_count") else ""
+            ocr_note = (
+                f"，OCR扫描={task_meta.get('ocr_scanned_items', 0)}"
+                f"/命中={task_meta.get('ocr_matched_reports', 0)}"
+                f"/硬伤拦截={task_meta.get('ocr_hard_rejected', 0)}"
+                f"({task_meta.get('ocr_provider') or 'auto'})"
+                if task_meta.get("ocr_scanned_items")
+                else ""
+            )
             _emit(
                 f"[task:{task.id}] 账号 {account_label} 完成：状态={task_status}，抓取={seen_cnt}，过滤={flt_cnt}，"
                 f"初筛通过={task_meta.get('stage1_passed', 0)}，详查请求={task_meta.get('detail_requests', 0)}，"
-                f"新增候选={len(cands)}{burst_note}{overflow_note}"
+                f"新增候选={len(cands)}{burst_note}{overflow_note}{ocr_note}"
             )
 
             if task_status == "ok":
@@ -1222,6 +1457,21 @@ def run_scan(
         summary["candidates_json"] = str(json_path.resolve())
         summary["candidates_md"] = str(md_path.resolve())
 
+    if summary["status"] == "ok" and not dry_run and app_config.maintenance.auto_prune_sold_on_scan:
+        try:
+            from saltfish.sold_pruner import prune_sold_deals
+
+            summary["sold_prune"] = prune_sold_deals(
+                app_config,
+                db,
+                force=False,
+                dry_run=False,
+                log_callback=_emit,
+            )
+        except Exception as exc:
+            _emit(f"[prune-sold] 自动清理已售商品异常（已忽略，不影响主扫描）：{exc}")
+            summary["sold_prune"] = {"ok": False, "ran": False, "error": str(exc)}
+
     finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     if not dry_run:
         db.record_run(
@@ -1232,13 +1482,20 @@ def run_scan(
             summary={k: v for k, v in summary.items() if k != "candidates"},
         )
 
-    _emit(f"[scan:{run_id}] 扫描结束：status={summary['status']}，新增候选={summary['new_candidates']}")
+    _emit(
+        f"[scan:{run_id}] 扫描结束：status={summary['status']}，新增候选={summary['new_candidates']}，"
+        f"OCR扫描={summary['ocr_scanned_items']}（硬伤拦截={summary['ocr_hard_rejected']}，引擎={summary['ocr_provider'] or '-'}）"
+    )
     return summary
 
 
 def check_items_availability(
     app_config: AppConfig,
     item_urls: dict[str, str],
+    *,
+    delay_min_sec: float = 0.0,
+    delay_max_sec: float = 0.0,
+    log_callback: Callable[[str], None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Live-check whether items are still on sale via Goofish detail MTOP + DOM fallback.
 
@@ -1247,6 +1504,13 @@ def check_items_availability(
     cleaned = {str(k).strip(): str(v).strip() for k, v in (item_urls or {}).items() if str(k).strip()}
     if not cleaned:
         return {}
+
+    def _emit(msg: str) -> None:
+        if log_callback is not None:
+            try:
+                log_callback(msg)
+            except Exception:
+                pass
 
     results: dict[str, dict[str, Any]] = {}
     try:
@@ -1265,7 +1529,7 @@ def check_items_availability(
             ephemeral_profile=ephemeral,
         ) as cdp:
             gated_reason: str | None = None
-            for iid, raw_url in cleaned.items():
+            for idx, (iid, raw_url) in enumerate(cleaned.items()):
                 if gated_reason is not None:
                     results[iid] = {
                         "checked": False,
@@ -1275,6 +1539,9 @@ def check_items_availability(
                         "reason": f"gate:{gated_reason}",
                     }
                     continue
+
+                if idx > 0 and delay_max_sec > 0:
+                    _human_delay(max(0.0, delay_min_sec), max(delay_min_sec, delay_max_sec), cdp)
 
                 target_url = f"https://www.goofish.com/item?id={iid}" if iid.isdigit() else raw_url
                 cdp.start_capture(("idle.pc.detail", "idle.item.detail"))
@@ -1288,6 +1555,7 @@ def check_items_availability(
                 gate = check_page_gate(cdp) or detail_block
                 if gate:
                     gated_reason = gate
+                    _emit(f"[prune-sold] 巡检触发安全/登录门槛 ({gate})，提前停止后续检查。")
                     results[iid] = {
                         "checked": False,
                         "available": True,
@@ -1322,6 +1590,9 @@ def check_items_availability(
                         "item_status_str": "",
                         "reason": dom_reason,
                     }
+
+                if not results[iid]["available"]:
+                    _emit(f"[prune-sold] 商品 {iid} 已失效：{results[iid]['reason']}")
     except Exception as exc:
         for iid in cleaned:
             results.setdefault(

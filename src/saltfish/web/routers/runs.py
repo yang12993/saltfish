@@ -25,6 +25,12 @@ class ScanTriggerPayload(BaseModel):
     dry_run: bool = False
 
 
+class PruneSoldPayload(BaseModel):
+    limit: int | None = None
+    force: bool = True
+    dry_run: bool = False
+
+
 def _runtime(request: Request) -> tuple[Path, Database, ScanRunner]:
     root_dir: Path = request.app.state.root_dir
     app_config = load_config(root_dir / "config.yaml", root_dir=root_dir)
@@ -44,6 +50,19 @@ def trigger_scan(payload: ScanTriggerPayload, request: Request) -> dict[str, Any
         return runner.start_scan(
             task_id=payload.task_id or None,
             guest=payload.guest,
+            dry_run=payload.dry_run,
+        )
+    except ScanAlreadyRunningError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post("/prune-sold")
+def trigger_prune_sold(payload: PruneSoldPayload, request: Request) -> dict[str, Any]:
+    _, _, runner = _runtime(request)
+    try:
+        return runner.start_prune_sold(
+            limit=payload.limit,
+            force=payload.force,
             dry_run=payload.dry_run,
         )
     except ScanAlreadyRunningError as exc:

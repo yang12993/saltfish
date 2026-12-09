@@ -14,7 +14,10 @@ accounts:
   cooldown_sec: 300
 
 scraping:
-  max_pages_per_task: 1
+  max_pages_per_task: 2
+  adaptive_extra_pages: 1
+  adaptive_page_new_ratio: 0.3
+  recheck_price_drops: true
   max_detail_per_task: 6
   high_value_burst_extra: 4
   max_detail_requests_per_task: 12
@@ -43,4 +46,19 @@ notification:
   no_proxy: true
   wecom_scripts_mode: "inline"  # inline | split | log_only
   verify_available_before_notify: true
+  min_notify_score: 8
   webhook_url: ""
+
+maintenance:
+  auto_prune_sold_on_scan: true
+  sold_check_interval_hours: 4.0
+  sold_check_batch_size: 15
+  cleanup_expired_images: true
+
+ocr:
+  enabled: true
+  auto_filter_hard_defects: true
+  strict_camera_defect: true
+  max_images_to_scan: 9
+  device: "auto"  # auto | gpu | cpu
+  preprocess_images: true

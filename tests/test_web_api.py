@@ -205,6 +205,10 @@ def test_deals_followup_scripts_images_and_blacklist(tmp_path: Path) -> None:
     assert refreshed["followup_status"] == "dismissed"
     assert refreshed["is_blacklisted"] is True
 
+    # followup_status=active hides dismissed/expired items while all history still returns them
+    assert client.get("/api/deals?followup_status=active").json()["total"] == 0
+    assert client.get("/api/deals").json()["total"] == 1
+
 
 def test_tasks_crud_round_trip(tmp_path: Path) -> None:
     root = _make_workspace(tmp_path)
@@ -579,3 +583,33 @@ def test_deal_detail_mapping_sync_images_and_cache_cleanup(tmp_path: Path, monke
     assert cl_body["result"]["removed_dirs"] >= 1
     assert not rejected_dir.exists()
     assert p_img.exists()
+
+    # 4. Verify POST /api/deals/7001/run-ocr persists ocr_summary & OCR settings/task profile round-trip
+    monkeypatch.setattr(
+        "saltfish.web.routers.deals.analyze_item_images_ocr",
+        lambda *a, **k: {
+            "enabled": True,
+            "engine_available": True,
+            "profile": "apple_phone",
+            "scanned_count": 1,
+            "matched_reports": [{"image_index": 1, "image_name": "img_1.jpg", "report_type": "aisi_report"}],
+            "model": "iPhone SE 2",
+            "region": "LL/A(美国)",
+            "lock_status": "无锁",
+            "hard_reject": True,
+            "hard_reject_reasons": ["显示屏异常(可能更换)"],
+            "soft_warnings": [],
+        },
+    )
+    ocr_res = client.post("/api/deals/7001/run-ocr?task_id=se3")
+    assert ocr_res.status_code == 200
+    assert ocr_res.json()["ocr_summary"]["hard_reject"] is True
+    reloaded = client.get("/api/deals/7001?task_id=se3").json()
+    assert reloaded["ocr_summary"]["region"] == "LL/A(美国)"
+
+    set_ocr = client.put(
+        "/api/settings",
+        json={"ocr": {"enabled": True, "auto_filter_hard_defects": True, "strict_camera_defect": False}},
+    )
+    assert set_ocr.status_code == 200
+    assert set_ocr.json()["settings"]["ocr"]["strict_camera_defect"] is False

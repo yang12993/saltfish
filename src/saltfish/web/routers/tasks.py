@@ -41,6 +41,8 @@ class TaskPayload(BaseModel):
     exclude_seller_tags: list[str] = Field(default_factory=list)
     cities: list[str] = Field(default_factory=list)
     max_pages: int | None = None
+    ocr_profile: str = ""
+    exclude_pickup_only: bool = False
     ai_criteria: str = ""
 
 

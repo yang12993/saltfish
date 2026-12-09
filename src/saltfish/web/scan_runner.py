@@ -18,6 +18,7 @@ from saltfish.browser import check_login_state, open_chrome_cdp
 from saltfish.config import load_config, load_watchlist
 from saltfish.db import Database
 from saltfish.scraper import check_items_availability, run_scan
+from saltfish.sold_pruner import prune_sold_deals
 
 
 def _ts_now() -> str:
@@ -156,6 +157,63 @@ class ScanRunner:
             with self._lock:
                 self._running = False
                 self._finished_at = _ts_now()
+
+    def start_prune_sold(
+        self,
+        *,
+        limit: int | None = None,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._running:
+                raise ScanAlreadyRunningError("当前已有扫描或检测任务正在运行，请稍后再试。")
+            self._running = True
+            self._current_action = "prune-sold"
+            self._current_task = f"limit={limit or 'default'}"
+            self._started_at = _ts_now()
+            self._last_error = ""
+            self._logs.clear()
+            self._publish("log", f"准备启动已售推荐商品巡检（force={force}，dry_run={dry_run}）...")
+
+        thread = threading.Thread(
+            target=self._run_prune_worker,
+            args=(limit, force, dry_run),
+            daemon=True,
+        )
+        thread.start()
+        return self.status()
+
+    def _run_prune_worker(self, limit: int | None, force: bool, dry_run: bool) -> None:
+        summary: dict[str, Any] | None = None
+        error_msg = ""
+        try:
+            app_config = load_config(self.root_dir / "config.yaml", root_dir=self.root_dir)
+            db = Database(app_config.storage.db_path)
+            summary = prune_sold_deals(
+                app_config,
+                db,
+                limit=limit,
+                force=force,
+                dry_run=dry_run,
+                log_callback=lambda msg: self._publish("log", msg),
+            )
+            self._publish("log", "已售巡检结果：" + json.dumps(summary, ensure_ascii=False))
+        except Exception as exc:
+            error_msg = str(exc)
+            self._publish("log", f"[ERROR] 已售巡检异常：{error_msg}")
+        finally:
+            with self._lock:
+                self._running = False
+                self._finished_at = _ts_now()
+                if summary is not None:
+                    self._last_summary = summary
+                self._last_error = error_msg
+                self._publish(
+                    "done",
+                    error_msg or "已售巡检完成",
+                    {"summary": summary, "error": error_msg, "running": False},
+                )
                 if summary_compact is not None:
                     self._last_summary = summary_compact
                 self._last_error = error_msg
@@ -201,6 +259,63 @@ class ScanRunner:
             with self._lock:
                 self._running = False
                 self._finished_at = _ts_now()
+
+    def start_prune_sold(
+        self,
+        *,
+        limit: int | None = None,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._running:
+                raise ScanAlreadyRunningError("当前已有扫描或检测任务正在运行，请稍后再试。")
+            self._running = True
+            self._current_action = "prune-sold"
+            self._current_task = f"limit={limit or 'default'}"
+            self._started_at = _ts_now()
+            self._last_error = ""
+            self._logs.clear()
+            self._publish("log", f"准备启动已售推荐商品巡检（force={force}，dry_run={dry_run}）...")
+
+        thread = threading.Thread(
+            target=self._run_prune_worker,
+            args=(limit, force, dry_run),
+            daemon=True,
+        )
+        thread.start()
+        return self.status()
+
+    def _run_prune_worker(self, limit: int | None, force: bool, dry_run: bool) -> None:
+        summary: dict[str, Any] | None = None
+        error_msg = ""
+        try:
+            app_config = load_config(self.root_dir / "config.yaml", root_dir=self.root_dir)
+            db = Database(app_config.storage.db_path)
+            summary = prune_sold_deals(
+                app_config,
+                db,
+                limit=limit,
+                force=force,
+                dry_run=dry_run,
+                log_callback=lambda msg: self._publish("log", msg),
+            )
+            self._publish("log", "已售巡检结果：" + json.dumps(summary, ensure_ascii=False))
+        except Exception as exc:
+            error_msg = str(exc)
+            self._publish("log", f"[ERROR] 已售巡检异常：{error_msg}")
+        finally:
+            with self._lock:
+                self._running = False
+                self._finished_at = _ts_now()
+                if summary is not None:
+                    self._last_summary = summary
+                self._last_error = error_msg
+                self._publish(
+                    "done",
+                    error_msg or "已售巡检完成",
+                    {"summary": summary, "error": error_msg, "running": False},
+                )
 
     def launch_login_chrome(self) -> dict[str, Any]:
         """Launch visible interactive `saltfish login` in a local console window on the host PC."""
@@ -248,3 +363,60 @@ class ScanRunner:
             with self._lock:
                 self._running = False
                 self._finished_at = _ts_now()
+
+    def start_prune_sold(
+        self,
+        *,
+        limit: int | None = None,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._running:
+                raise ScanAlreadyRunningError("当前已有扫描或检测任务正在运行，请稍后再试。")
+            self._running = True
+            self._current_action = "prune-sold"
+            self._current_task = f"limit={limit or 'default'}"
+            self._started_at = _ts_now()
+            self._last_error = ""
+            self._logs.clear()
+            self._publish("log", f"准备启动已售推荐商品巡检（force={force}，dry_run={dry_run}）...")
+
+        thread = threading.Thread(
+            target=self._run_prune_worker,
+            args=(limit, force, dry_run),
+            daemon=True,
+        )
+        thread.start()
+        return self.status()
+
+    def _run_prune_worker(self, limit: int | None, force: bool, dry_run: bool) -> None:
+        summary: dict[str, Any] | None = None
+        error_msg = ""
+        try:
+            app_config = load_config(self.root_dir / "config.yaml", root_dir=self.root_dir)
+            db = Database(app_config.storage.db_path)
+            summary = prune_sold_deals(
+                app_config,
+                db,
+                limit=limit,
+                force=force,
+                dry_run=dry_run,
+                log_callback=lambda msg: self._publish("log", msg),
+            )
+            self._publish("log", "已售巡检结果：" + json.dumps(summary, ensure_ascii=False))
+        except Exception as exc:
+            error_msg = str(exc)
+            self._publish("log", f"[ERROR] 已售巡检异常：{error_msg}")
+        finally:
+            with self._lock:
+                self._running = False
+                self._finished_at = _ts_now()
+                if summary is not None:
+                    self._last_summary = summary
+                self._last_error = error_msg
+                self._publish(
+                    "done",
+                    error_msg or "已售巡检完成",
+                    {"summary": summary, "error": error_msg, "running": False},
+                )

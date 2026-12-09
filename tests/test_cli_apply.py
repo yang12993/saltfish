@@ -237,3 +237,100 @@ def test_apply_skips_sold_item_and_fails_open_when_unchecked(
     assert sold_row is not None
     assert sold_row["status"] == "filtered_out"
     assert sold_row["followup_status"] == "expired"
+
+
+def test_apply_and_notify_respect_min_notify_score_while_persisting_scripts(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    root, db = _setup_workspace(tmp_path)
+    (root / "config.yaml").write_text(
+        "notification:\n  min_notify_score: 8\n",
+        encoding="utf-8",
+    )
+    sent_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cli,
+        "dispatch_notifications",
+        lambda **kwargs: sent_calls.append(kwargs) or {"ok": True, "channels": []},
+    )
+
+    pending_path = root / "data" / "decisions" / "pending.json"
+    pending_path.parent.mkdir(parents=True, exist_ok=True)
+    pending_path.write_text(
+        json.dumps(
+            {
+                "marks": [
+                    {"item_id": "1001", "decision": "approved", "reason": "8分好物", "score": 8},
+                    {"item_id": "1002", "decision": "approved", "reason": "7分一般备选", "score": 7},
+                ],
+                "blacklist": [],
+                "notifications": [
+                    {
+                        "item_id": "1001",
+                        "title": "¥380 8分推荐",
+                        "message": "推送到企微",
+                        "url": "https://www.goofish.com/item?id=1001",
+                        "score": 8,
+                    },
+                    {
+                        "item_id": "1002",
+                        "title": "¥300 7分备选",
+                        "message": "仅留 Web 工作台",
+                        "url": "https://www.goofish.com/item?id=1002",
+                        "score": 7,
+                        "inquiry_script": "请问有没有拆修过？",
+                        "bargain_script": "280可以出吗？",
+                    },
+                    {
+                        "title": "风控告警",
+                        "message": "需要扫码",
+                        "alert": True,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["--root", str(root), "apply"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["notifications_sent"] == 2
+    assert out["notifications_skipped_low_score"] == 1
+    assert out["skipped_low_score"][0]["item_id"] == "1002"
+    assert out["skipped_low_score"][0]["score"] == 7
+
+    # Only 1001 (score=8) and alert=True were pushed
+    assert len(sent_calls) == 2
+    assert any(c.get("alert") for c in sent_calls)
+    assert any("1001" in str(c.get("url")) for c in sent_calls)
+    assert not any("1002" in str(c.get("url")) for c in sent_calls)
+
+    # 1002 remains approved (in Web UI) with scripts persisted, and not marked notified
+    row_7 = db.get_item("1002")
+    assert row_7 is not None
+    assert row_7["status"] == "approved"
+    assert row_7["notified_at"] == ""
+    assert row_7["inquiry_script"] == "请问有没有拆修过？"
+    assert row_7["bargain_script"] == "280可以出吗？"
+
+    # Also test direct `saltfish notify` gate when score is resolved from DB
+    capsys.readouterr()
+    rc_notify = cli.main(
+        [
+            "--root",
+            str(root),
+            "notify",
+            "--item-id",
+            "1002",
+            "--title",
+            "7分测试",
+            "--message",
+            "应被拦截",
+        ]
+    )
+    assert rc_notify == 0
+    notify_out = json.loads(capsys.readouterr().out)
+    assert notify_out["skipped_low_score"] is True
+    assert len(sent_calls) == 2

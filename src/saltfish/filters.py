@@ -12,6 +12,50 @@ _NUMBER_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _ASCII_TOKEN_PATTERN = re.compile(r"^[a-z0-9 ]+$")
 _ASCII_BOUNDARY = r"[a-z0-9]"
 
+_PICKUP_ONLY_PHRASES = (
+    "仅限自提",
+    "仅自提",
+    "只自提",
+    "限自提",
+    "只出自提",
+    "仅出自提",
+    "仅支持自提",
+    "只支持自提",
+    "仅限面交",
+    "仅面交",
+    "只面交",
+    "只限面交",
+    "只出面交",
+    "仅出面交",
+    "仅支持面交",
+    "只支持面交",
+    "仅限当面交易",
+    "不支持邮寄",
+    "不可邮寄",
+    "无法邮寄",
+    "不能邮寄",
+    "拒绝邮寄",
+    "不邮寄",
+    "不发快递",
+    "不寄快递",
+    "不发物流",
+    "不走快递",
+    "外地不发",
+    "外地不邮",
+    "不出外地",
+    "不寄外地",
+    "不发外地",
+    "仅出本地",
+    "只出本地",
+    "仅限同城",
+    "只限同城",
+    "只出同城",
+    "仅出同城",
+)
+_PICKUP_ONLY_RE = re.compile("|".join(re.escape(p) for p in _PICKUP_ONLY_PHRASES))
+_PICKUP_NEGATION_PREFIXES = ("不是", "并非", "不仅", "不止", "不只是", "不仅限", "不只限", "不", "非")
+_PICKUP_ONLY_TAG_MARKERS = ("仅限自提", "仅自提", "只支持自提", "仅支持自提", "不支持邮寄", "仅限面交", "仅面交")
+
 
 @dataclass(frozen=True)
 class FilterResult:
@@ -71,6 +115,32 @@ def parse_price(raw: Any) -> float | None:
         return None
 
 
+def detect_pickup_only(item: dict[str, Any], *, include_description: bool = False) -> tuple[bool, str]:
+    """Detect explicit pickup-only / no-shipping constraints while avoiding false positives."""
+    if item.get("pickup_only_flag"):
+        reason = str(item.get("pickup_only_reason") or "structured_pickup_only").strip()
+        return True, reason
+
+    for tag in item.get("seller_tags") or []:
+        tag_text = str(tag or "").strip()
+        for marker in _PICKUP_ONLY_TAG_MARKERS:
+            if marker in tag_text:
+                return True, f"tag:{tag_text}"
+
+    title = str(item.get("title") or "")
+    description = str(item.get("description") or item.get("desc") or "") if include_description else ""
+    combined = normalize_text(f"{title} {description}" if description else title)
+    if not combined:
+        return False, ""
+
+    for match in _PICKUP_ONLY_RE.finditer(combined):
+        prefix = combined[max(0, match.start() - 5) : match.start()]
+        if any(prefix.endswith(neg) for neg in _PICKUP_NEGATION_PREFIXES):
+            continue
+        return True, match.group(0)
+    return False, ""
+
+
 def apply_hard_filters(item: dict[str, Any], task: WatchTask) -> FilterResult:
     """Evaluate a normalized search item against WatchTask deterministic constraints."""
     if item.get("is_available") is False:
@@ -117,6 +187,11 @@ def apply_hard_filters(item: dict[str, Any], task: WatchTask) -> FilterResult:
         if not city or not any(target in city for target in task.cities):
             return FilterResult(False, f"city_mismatch:{city or 'unknown'}")
 
+    if task.exclude_pickup_only:
+        is_pickup, pickup_reason = detect_pickup_only(item, include_description=False)
+        if is_pickup:
+            return FilterResult(False, f"pickup_only:{pickup_reason}")
+
     return FilterResult(True, "ok")
 
 
@@ -143,6 +218,11 @@ def apply_detail_filters(item: dict[str, Any], task: WatchTask) -> FilterResult:
     for word in task.exclude_words:
         if keyword_matches(word, combined_norm):
             return FilterResult(False, f"detail_exclude_word:{word}")
+
+    if task.exclude_pickup_only:
+        is_pickup, pickup_reason = detect_pickup_only(item, include_description=True)
+        if is_pickup:
+            return FilterResult(False, f"detail_pickup_only:{pickup_reason}")
 
     return FilterResult(True, "ok")
 

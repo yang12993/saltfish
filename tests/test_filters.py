@@ -120,3 +120,53 @@ def test_apply_detail_filters_catches_desc_exclude_and_price_range() -> None:
     )
     assert hit_price.passed is False
     assert "detail_price_above_max" in hit_price.reason
+
+
+def test_exclude_pickup_only_precise_matching_and_no_false_positives() -> None:
+    task = WatchTask(
+        id="se3",
+        name="se3",
+        enabled=True,
+        keyword="iphone se3",
+        min_price=300,
+        max_price=800,
+        exclude_pickup_only=True,
+    )
+
+    # Positive pickup-only rejections in Stage-1 title & Stage-2 description
+    for bad_title in (
+        "iPhone SE3 美版 64G 仅限自提",
+        "苹果SE3 128G 仅自提不出外地",
+        "美版SE3 仅面交 同城来拿",
+        "个人自用SE3 不发快递",
+        "iPhone SE3 不支持邮寄 只出自提",
+    ):
+        res = apply_hard_filters({"title": bad_title, "price": 580.0}, task)
+        assert res.passed is False, f"Expected reject for {bad_title!r}"
+        assert res.reason.startswith("pickup_only:")
+
+    # Structured flag rejection
+    res_flag = apply_hard_filters(
+        {"title": "iPhone SE3 美版 64G", "price": 580.0, "pickup_only_flag": True, "pickup_only_reason": "field:onlySelfPickup"},
+        task,
+    )
+    assert res_flag.passed is False
+    assert res_flag.reason == "pickup_only:field:onlySelfPickup"
+
+    # Stage-2 description pickup-only rejection
+    res_desc = apply_detail_filters(
+        {"title": "iPhone SE3 美版 64G", "description": "成色很好，仅支持面交，外地不发。", "price": 580.0},
+        task,
+    )
+    assert res_desc.passed is False
+    assert res_desc.reason.startswith("detail_pickup_only:")
+
+    # No false positives on normal listings mentioning optional pickup or negated phrasing
+    for ok_title, ok_desc in (
+        ("iPhone SE3 64G 包邮，同城可自提", "支持自提，外地可顺丰邮寄"),
+        ("个人自用 SE3 128G 优先自提", "本地自提优惠20，也可走闲鱼担保快递"),
+        ("iPhone SE3 美版 64G", "不包邮，默认顺丰到付，非仅自提"),
+        ("苹果 SE3 128G 自提优先", "外地可邮寄，不仅自提"),
+    ):
+        assert apply_hard_filters({"title": ok_title, "price": 580.0}, task).passed is True, ok_title
+        assert apply_detail_filters({"title": ok_title, "description": ok_desc, "price": 580.0}, task).passed is True, ok_desc

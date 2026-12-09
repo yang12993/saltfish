@@ -13,7 +13,9 @@ from pydantic import BaseModel
 from saltfish.config import AppConfig, load_config, load_watchlist
 from saltfish.db import Database, VALID_FOLLOWUP_STATUSES
 from saltfish.notifier import clean_desktop_link, convert_goofish_link
+from saltfish.ocr_inspector import analyze_item_images_ocr
 from saltfish.scraper import _download_images, summarize_seller_profile
+from saltfish.sold_pruner import release_expired_item_images
 from saltfish.web.auth import require_auth
 from saltfish.web.scan_runner import ScanAlreadyRunningError, ScanRunner
 
@@ -29,9 +31,10 @@ def _runtime(request: Request) -> tuple[Path, AppConfig, Database]:
     return root_dir, app_config, db
 
 
-def _to_image_urls(local_images: list[str], candidates_dir: Path) -> list[str]:
+def resolve_local_image_paths(local_images: list[str], candidates_dir: Path) -> list[str]:
+    """Resolve stored image paths safely inside candidates_dir (supports Windows/Linux cross-OS paths)."""
     base = candidates_dir.resolve()
-    urls: list[str] = []
+    resolved_paths: list[str] = []
     seen: set[str] = set()
     for raw in local_images or []:
         if not raw:
@@ -44,7 +47,6 @@ def _to_image_urls(local_images: list[str], candidates_dir: Path) -> list[str]:
         else:
             candidate_paths.append(base / p)
 
-        # Cross-OS fallback (e.g., Windows host paths read inside Linux container)
         norm = raw_str.replace("\\", "/")
         lower = norm.lower()
         marker = "/candidates/"
@@ -58,14 +60,22 @@ def _to_image_urls(local_images: list[str], candidates_dir: Path) -> list[str]:
             try:
                 resolved = cand.resolve()
                 if resolved.is_file() and resolved.is_relative_to(base):
-                    rel = resolved.relative_to(base).as_posix()
-                    url = f"/api/images/{quote(rel, safe='/')}"
-                    if url not in seen:
-                        seen.add(url)
-                        urls.append(url)
+                    key = str(resolved)
+                    if key not in seen:
+                        seen.add(key)
+                        resolved_paths.append(key)
                     break
             except Exception:
                 continue
+    return resolved_paths
+
+
+def _to_image_urls(local_images: list[str], candidates_dir: Path) -> list[str]:
+    base = candidates_dir.resolve()
+    urls: list[str] = []
+    for path_str in resolve_local_image_paths(local_images, base):
+        rel = Path(path_str).relative_to(base).as_posix()
+        urls.append(f"/api/images/{quote(rel, safe='/')}")
     return urls
 
 
@@ -135,6 +145,7 @@ def _enrich_deal(row: dict[str, Any], candidates_dir: Path, *, include_heavy: bo
             "items": (seller_profile.get("items") or [])[: (20 if include_heavy else 6)],
             "ratings": (seller_profile.get("ratings") or [])[: (12 if include_heavy else 0)],
         },
+        "ocr_summary": row.get("ocr_summary") or {},
     }
     if include_heavy:
         out["detail"] = {
@@ -181,10 +192,17 @@ def list_deals(
     else:
         statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
 
+    exclude_followups: list[str] | None = None
+    effective_followup: str | None = followup_status or None
+    if effective_followup == "active":
+        effective_followup = None
+        exclude_followups = ["expired", "dismissed"]
+
     rows, total = db.list_items(
         statuses=statuses,
         task_id=task_id or None,
-        followup_status=followup_status or None,
+        followup_status=effective_followup,
+        exclude_followup_statuses=exclude_followups,
         search=q,
         sort_by=sort if sort in ("latest", "score") else "latest",
         limit=limit,
@@ -314,7 +332,7 @@ def check_deal_availability(
     request: Request,
     task_id: str | None = None,
 ) -> dict[str, Any]:
-    _, _, db = _runtime(request)
+    _, app_config, db = _runtime(request)
     row = db.get_item(item_id, task_id=task_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
@@ -327,9 +345,18 @@ def check_deal_availability(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     followup_status = row.get("followup_status") or "to_contact"
-    if live.get("checked") and not live.get("available"):
-        db.update_followup(item_id, followup_status="expired", task_id=task_id)
-        followup_status = "expired"
+    if live.get("checked"):
+        is_avail = bool(live.get("available", True))
+        db.record_availability_check(
+            item_id,
+            available=is_avail,
+            reason=str(live.get("reason") or ""),
+            task_id=row.get("task_id") or task_id,
+        )
+        if not is_avail:
+            followup_status = "expired"
+            if app_config.maintenance.cleanup_expired_images:
+                release_expired_item_images(app_config, db, row, dry_run=False)
 
     return {
         "checked": bool(live.get("checked")),
@@ -384,6 +411,56 @@ def sync_deal_images(
         "cached_image_count": len(image_urls),
         "total_image_count": max(len(raw_urls), len(image_urls)),
     }
+
+
+@router.post("/deals/{item_id}/run-ocr")
+def run_deal_ocr(
+    item_id: str,
+    request: Request,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    root_dir, app_config, db = _runtime(request)
+    row = db.get_item(item_id, task_id=task_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应商品。")
+
+    resolved_imgs = resolve_local_image_paths(row.get("local_images") or [], app_config.storage.candidates_dir)
+    if not resolved_imgs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="本地暂无已缓存的实拍图，请先点击「补拉全部实拍图」后再执行 OCR 识别。",
+        )
+
+    profile = "apple_phone"
+    ex_words: list[str] = []
+    try:
+        for t in load_watchlist(root_dir / "watchlist.yaml"):
+            if t.id == row.get("task_id"):
+                if t.ocr_profile:
+                    profile = t.ocr_profile
+                ex_words = list(t.exclude_words)
+                break
+    except Exception:
+        pass
+
+    ocr_summary = analyze_item_images_ocr(
+        resolved_imgs,
+        ocr_profile=profile,
+        task_exclude_words=ex_words,
+        auto_filter_hard_defects=False,
+        strict_camera_defect=app_config.ocr.strict_camera_defect,
+        max_images=max(app_config.ocr.max_images_to_scan, len(resolved_imgs)),
+        device=app_config.ocr.device,
+        preprocess_images=app_config.ocr.preprocess_images,
+    )
+    if not ocr_summary.get("engine_available", True):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="本地 OCR 引擎（rapidocr / onnxruntime）未就绪，请检查依赖安装。",
+        )
+
+    db.update_ocr_summary(item_id, ocr_summary, task_id=row.get("task_id") or task_id)
+    return {"ok": True, "ocr_summary": ocr_summary}
 
 
 @router.get("/images/{rel_path:path}")

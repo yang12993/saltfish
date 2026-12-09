@@ -19,6 +19,7 @@ from saltfish.config import (
 )
 from saltfish.db import Database
 from saltfish.notifier import is_valid_http_url, send_wecom_bot
+from saltfish.ocr_inspector import get_ocr_runtime_info
 from saltfish.web.auth import require_auth
 
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
@@ -27,6 +28,8 @@ router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depe
 def _serialize_settings(root_dir: Path) -> dict[str, Any]:
     app_config = load_config(root_dir / "config.yaml", root_dir=root_dir)
     wecom_url, wecom_source = load_wecom_bot_url(app_config)
+    db = Database(app_config.storage.db_path)
+    last_sold_prune_at = db.get_maintenance_state("last_sold_prune_at")
     return {
         "accounts": {
             "strategy": app_config.accounts.strategy,
@@ -34,6 +37,9 @@ def _serialize_settings(root_dir: Path) -> dict[str, Any]:
         },
         "scraping": {
             "max_pages_per_task": app_config.scraping.max_pages_per_task,
+            "adaptive_extra_pages": app_config.scraping.adaptive_extra_pages,
+            "adaptive_page_new_ratio": app_config.scraping.adaptive_page_new_ratio,
+            "recheck_price_drops": app_config.scraping.recheck_price_drops,
             "max_detail_per_task": app_config.scraping.max_detail_per_task,
             "high_value_burst_extra": app_config.scraping.high_value_burst_extra,
             "max_detail_requests_per_task": app_config.scraping.max_detail_requests_per_task,
@@ -55,6 +61,7 @@ def _serialize_settings(root_dir: Path) -> dict[str, Any]:
             "no_proxy": app_config.notification.no_proxy,
             "wecom_scripts_mode": app_config.notification.wecom_scripts_mode,
             "verify_available_before_notify": app_config.notification.verify_available_before_notify,
+            "min_notify_score": app_config.notification.min_notify_score,
             "wecom_bound": bool(wecom_url),
             "wecom_source": wecom_source,
             "wecom_masked_url": mask_webhook_url(wecom_url),
@@ -68,6 +75,22 @@ def _serialize_settings(root_dir: Path) -> dict[str, Any]:
             "candidate_retention_days": app_config.storage.candidate_retention_days,
             **get_candidates_storage_stats(app_config.storage.candidates_dir),
         },
+        "ocr": {
+            "enabled": app_config.ocr.enabled,
+            "auto_filter_hard_defects": app_config.ocr.auto_filter_hard_defects,
+            "strict_camera_defect": app_config.ocr.strict_camera_defect,
+            "max_images_to_scan": app_config.ocr.max_images_to_scan,
+            "device": app_config.ocr.device,
+            "preprocess_images": app_config.ocr.preprocess_images,
+            "runtime": get_ocr_runtime_info(),
+        },
+        "maintenance": {
+            "auto_prune_sold_on_scan": app_config.maintenance.auto_prune_sold_on_scan,
+            "sold_check_interval_hours": app_config.maintenance.sold_check_interval_hours,
+            "sold_check_batch_size": app_config.maintenance.sold_check_batch_size,
+            "cleanup_expired_images": app_config.maintenance.cleanup_expired_images,
+            "last_sold_prune_at": last_sold_prune_at,
+        },
     }
 
 
@@ -78,6 +101,8 @@ class SettingsUpdatePayload(BaseModel):
     notification: dict[str, Any] | None = None
     browser: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
+    ocr: dict[str, Any] | None = None
+    maintenance: dict[str, Any] | None = None
 
 
 class CleanupCachePayload(BaseModel):

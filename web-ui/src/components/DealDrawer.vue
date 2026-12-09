@@ -16,6 +16,7 @@ import {
   ZoomIn,
   RefreshCw,
   ImageDown,
+  ScanText,
 } from 'lucide-vue-next';
 import { api, type DealItem } from '../api/client';
 import { copyText } from '../utils/clipboard';
@@ -49,7 +50,15 @@ const dismissSellerItems = ref(true);
 const checkingAvail = ref(false);
 const availResult = ref<{ checked: boolean; available: boolean; item_status_str: string; reason: string } | null>(null);
 const syncingImages = ref(false);
+const runningOcr = ref(false);
 const actionError = ref('');
+
+const OCR_TYPE_LABELS: Record<string, string> = {
+  aisi_report: '爱思报告',
+  shalou_report: '沙漏报告',
+  ios_about: '关于本机',
+  ios_battery_parts: '电池/零件',
+};
 
 const images = computed(() => {
   if (!deal.value) return [];
@@ -241,6 +250,21 @@ async function syncAllImages() {
     syncingImages.value = false;
   }
 }
+
+async function runOcrNow() {
+  if (!deal.value) return;
+  runningOcr.value = true;
+  actionError.value = '';
+  try {
+    const res = await api.runDealOcr(deal.value.item_id, deal.value.task_id);
+    deal.value.ocr_summary = res.ocr_summary;
+    emit('updated');
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : 'OCR 识别失败';
+  } finally {
+    runningOcr.value = false;
+  }
+}
 </script>
 
 <template>
@@ -372,6 +396,95 @@ async function syncAllImages() {
         <div class="rounded-2xl border border-amber-200/80 bg-amber-50/50 p-4 space-y-1.5">
           <div class="text-xs font-semibold text-amber-900">AI 图文审阅结论</div>
           <p class="text-sm text-stone-800 leading-relaxed">{{ deal.agent_reason || deal.filter_reason || '暂无审阅说明' }}</p>
+        </div>
+
+        <!-- Local OCR Inspection Summary -->
+        <div class="rounded-2xl border border-stone-200 bg-white p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              <ScanText class="w-4 h-4 text-sky-600" />
+              <span class="text-xs font-semibold text-stone-800">本地 OCR 验机 / 系统截图解析</span>
+              <span
+                v-if="deal.ocr_summary?.hard_reject"
+                class="text-[10px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-semibold"
+              >
+                命中硬伤红线
+              </span>
+              <span
+                v-else-if="deal.ocr_summary?.matched_reports?.length"
+                class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium"
+              >
+                已命中 {{ deal.ocr_summary.matched_reports.length }} 张验机/系统图
+              </span>
+              <span
+                v-if="deal.ocr_summary?.provider"
+                class="text-[10px] px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 font-mono"
+              >
+                {{ deal.ocr_summary.provider }}
+              </span>
+            </div>
+            <button
+              type="button"
+              :disabled="runningOcr"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-300 text-xs text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+              @click="runOcrNow"
+            >
+              <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': runningOcr }" />
+              <span>{{ runningOcr ? 'OCR 识别中...' : (deal.ocr_summary?.scanned_count ? '重新 OCR 识别' : '立即 OCR 识别') }}</span>
+            </button>
+          </div>
+
+          <template v-if="deal.ocr_summary?.matched_reports?.length">
+            <div class="flex flex-wrap gap-1.5 text-[11px]">
+              <span
+                v-for="rep in deal.ocr_summary.matched_reports"
+                :key="`${rep.image_index}-${rep.report_type}`"
+                class="px-2 py-0.5 rounded-lg bg-sky-50 text-sky-800 border border-sky-200"
+              >
+                第 {{ rep.image_index }} 张 · {{ OCR_TYPE_LABELS[rep.report_type] || rep.report_type }}
+              </span>
+              <span v-if="deal.ocr_summary.model" class="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700">
+                {{ deal.ocr_summary.model }}
+              </span>
+              <span v-if="deal.ocr_summary.capacity" class="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700">
+                {{ deal.ocr_summary.capacity }}
+              </span>
+              <span v-if="deal.ocr_summary.region" class="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700">
+                {{ deal.ocr_summary.region }}
+              </span>
+              <span v-if="deal.ocr_summary.lock_status" class="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700">
+                {{ deal.ocr_summary.lock_status }}
+              </span>
+              <span
+                v-if="deal.ocr_summary.battery_health_pct !== null && deal.ocr_summary.battery_health_pct !== undefined"
+                class="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700"
+              >
+                电池 {{ deal.ocr_summary.battery_health_pct }}%
+              </span>
+            </div>
+
+            <div
+              v-if="deal.ocr_summary.hard_reject_reasons?.length"
+              class="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 space-y-0.5"
+            >
+              <div class="font-semibold">硬伤告警：</div>
+              <div v-for="(r, i) in deal.ocr_summary.hard_reject_reasons" :key="i">• {{ r }}</div>
+            </div>
+
+            <div
+              v-if="deal.ocr_summary.soft_warnings?.length"
+              class="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800 space-y-0.5"
+            >
+              <div class="font-semibold">风险提示：</div>
+              <div v-for="(w, i) in deal.ocr_summary.soft_warnings" :key="i">• {{ w }}</div>
+            </div>
+          </template>
+          <p v-else-if="deal.ocr_summary?.scanned_count" class="text-xs text-stone-500">
+            已扫描 {{ deal.ocr_summary.scanned_count }} 张本地缓存图，未检测到爱思/沙漏/关于本机/电池截图。
+          </p>
+          <p v-else class="text-xs text-stone-400">
+            尚未运行本地 OCR 解析；若商品图包含爱思报告、关于本机或电池截图，可点击右上角立即解析。
+          </p>
         </div>
 
         <!-- Collapsible Inquiry & Bargain Scripts (按需展开) -->

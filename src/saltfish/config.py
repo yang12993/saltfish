@@ -15,6 +15,8 @@ import yaml
 VALID_ACCOUNT_STRATEGIES = ("auto", "fixed", "rotate", "guest")
 VALID_DECISION_MODES = ("ai", "keyword")
 VALID_WECOM_SCRIPTS_MODES = ("inline", "split", "log_only")
+VALID_OCR_DEVICES = ("auto", "gpu", "cpu")
+VALID_OCR_PROFILES = ("", "apple_phone")
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,10 @@ class AccountConfig:
 class ScrapingConfig:
     """Scraping cadence, seller profile cache, and market history settings."""
 
-    max_pages_per_task: int = 1
+    max_pages_per_task: int = 2
+    adaptive_extra_pages: int = 1
+    adaptive_page_new_ratio: float = 0.30
+    recheck_price_drops: bool = True
     max_detail_per_task: int = 6
     high_value_burst_extra: int = 4
     max_detail_requests_per_task: int = 12
@@ -85,7 +90,30 @@ class NotificationConfig:
     no_proxy: bool = True
     wecom_scripts_mode: str = "inline"
     verify_available_before_notify: bool = False
+    min_notify_score: int = 8
     webhook_url: str = ""
+
+
+@dataclass(frozen=True)
+class MaintenanceConfig:
+    """Automatic sold-item pruning and expired-cache cleanup settings."""
+
+    auto_prune_sold_on_scan: bool = True
+    sold_check_interval_hours: float = 4.0
+    sold_check_batch_size: int = 15
+    cleanup_expired_images: bool = True
+
+
+@dataclass(frozen=True)
+class OcrConfig:
+    """Local OCR inspection settings."""
+
+    enabled: bool = True
+    auto_filter_hard_defects: bool = True
+    strict_camera_defect: bool = True
+    max_images_to_scan: int = 9
+    device: str = "auto"
+    preprocess_images: bool = True
 
 
 @dataclass(frozen=True)
@@ -99,6 +127,8 @@ class AppConfig:
     guard: GuardConfig
     storage: StorageConfig
     notification: NotificationConfig
+    ocr: OcrConfig = field(default_factory=OcrConfig)
+    maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
 
 
 @dataclass(frozen=True)
@@ -125,6 +155,8 @@ class WatchTask:
     exclude_seller_tags: list[str] = field(default_factory=list)
     cities: list[str] = field(default_factory=list)
     max_pages: int | None = None
+    ocr_profile: str = ""
+    exclude_pickup_only: bool = False
     ai_criteria: str = ""
 
 
@@ -170,6 +202,8 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
     g_raw = raw.get("guard") or {}
     st_raw = raw.get("storage") or {}
     n_raw = raw.get("notification") or {}
+    o_raw = raw.get("ocr") or {}
+    m_raw = raw.get("maintenance") or {}
 
     browser = BrowserConfig(
         channel=str(b_raw.get("channel", "chrome") or "chrome"),
@@ -204,8 +238,15 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
     default_req_cap = max(12, max_detail + burst_extra)
     max_detail_requests = max(max_detail, int(raw_req_cap) if raw_req_cap is not None else default_req_cap)
 
+    adaptive_ratio = float(s_raw.get("adaptive_page_new_ratio", 0.30))
+    if not (0.0 <= adaptive_ratio <= 1.0):
+        raise ValueError("Invalid scraping.adaptive_page_new_ratio: require 0.0 <= ratio <= 1.0.")
+
     scraping = ScrapingConfig(
-        max_pages_per_task=max(1, int(s_raw.get("max_pages_per_task", 1))),
+        max_pages_per_task=max(1, int(s_raw.get("max_pages_per_task", 2))),
+        adaptive_extra_pages=max(0, int(s_raw.get("adaptive_extra_pages", 1))),
+        adaptive_page_new_ratio=adaptive_ratio,
+        recheck_price_drops=bool(s_raw.get("recheck_price_drops", True)),
         max_detail_per_task=max_detail,
         high_value_burst_extra=burst_extra,
         max_detail_requests_per_task=max_detail_requests,
@@ -236,6 +277,10 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
             f"Invalid notification.wecom_scripts_mode {scripts_mode!r}; expected one of {VALID_WECOM_SCRIPTS_MODES}."
         )
 
+    min_notify_score = int(n_raw.get("min_notify_score", 8))
+    if not (0 <= min_notify_score <= 10):
+        raise ValueError("Invalid notification.min_notify_score: require 0 <= score <= 10.")
+
     notification = NotificationConfig(
         windows_toast=bool(n_raw.get("windows_toast", True)),
         wecom_bot_url=str(n_raw.get("wecom_bot_url", "") or "").strip(),
@@ -243,7 +288,30 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
         no_proxy=bool(n_raw.get("no_proxy", True)),
         wecom_scripts_mode=scripts_mode,
         verify_available_before_notify=bool(n_raw.get("verify_available_before_notify", False)),
+        min_notify_score=min_notify_score,
         webhook_url=str(n_raw.get("webhook_url", "") or ""),
+    )
+
+    ocr_device = str(o_raw.get("device", "auto") or "auto").strip().lower()
+    if ocr_device not in VALID_OCR_DEVICES:
+        raise ValueError(
+            f"Invalid ocr.device {ocr_device!r}; expected one of {VALID_OCR_DEVICES}."
+        )
+
+    ocr = OcrConfig(
+        enabled=bool(o_raw.get("enabled", True)),
+        auto_filter_hard_defects=bool(o_raw.get("auto_filter_hard_defects", True)),
+        strict_camera_defect=bool(o_raw.get("strict_camera_defect", True)),
+        max_images_to_scan=max(0, int(o_raw.get("max_images_to_scan", 9))),
+        device=ocr_device,
+        preprocess_images=bool(o_raw.get("preprocess_images", True)),
+    )
+
+    maintenance = MaintenanceConfig(
+        auto_prune_sold_on_scan=bool(m_raw.get("auto_prune_sold_on_scan", True)),
+        sold_check_interval_hours=max(0.0, float(m_raw.get("sold_check_interval_hours", 4.0))),
+        sold_check_batch_size=max(1, int(m_raw.get("sold_check_batch_size", 15))),
+        cleanup_expired_images=bool(m_raw.get("cleanup_expired_images", True)),
     )
 
     return AppConfig(
@@ -254,6 +322,8 @@ def load_config(config_path: Path, root_dir: Path | None = None) -> AppConfig:
         guard=guard,
         storage=storage,
         notification=notification,
+        ocr=ocr,
+        maintenance=maintenance,
     )
 
 
@@ -300,6 +370,12 @@ def _validate_and_build_task(entry: dict[str, Any], idx: int, seen_ids: set[str]
     if max_pages is not None and max_pages < 1:
         raise ValueError(f"Task '{task_id}' max_pages must be >= 1.")
 
+    ocr_profile = str(entry.get("ocr_profile", "") or "").strip().lower()
+    if ocr_profile not in VALID_OCR_PROFILES:
+        raise ValueError(
+            f"Task '{task_id}' has invalid ocr_profile {ocr_profile!r}; expected one of {VALID_OCR_PROFILES}."
+        )
+
     return WatchTask(
         id=task_id,
         name=str(entry.get("name") or task_id).strip(),
@@ -323,6 +399,8 @@ def _validate_and_build_task(entry: dict[str, Any], idx: int, seen_ids: set[str]
         ),
         cities=_as_str_list(entry.get("cities"), f"{task_id}.cities"),
         max_pages=max_pages,
+        ocr_profile=ocr_profile,
+        exclude_pickup_only=bool(entry.get("exclude_pickup_only", False)),
         ai_criteria=str(entry.get("ai_criteria", "") or "").strip(),
     )
 
@@ -442,6 +520,9 @@ def save_config_sections(
         "accounts": {"strategy", "cooldown_sec"},
         "scraping": {
             "max_pages_per_task",
+            "adaptive_extra_pages",
+            "adaptive_page_new_ratio",
+            "recheck_price_drops",
             "max_detail_per_task",
             "high_value_burst_extra",
             "max_detail_requests_per_task",
@@ -460,10 +541,25 @@ def save_config_sections(
             "no_proxy",
             "wecom_scripts_mode",
             "verify_available_before_notify",
+            "min_notify_score",
             "webhook_url",
         },
         "browser": {"start_minimized", "navigation_timeout_ms", "no_proxy"},
         "storage": {"candidate_retention_days"},
+        "ocr": {
+            "enabled",
+            "auto_filter_hard_defects",
+            "strict_camera_defect",
+            "max_images_to_scan",
+            "device",
+            "preprocess_images",
+        },
+        "maintenance": {
+            "auto_prune_sold_on_scan",
+            "sold_check_interval_hours",
+            "sold_check_batch_size",
+            "cleanup_expired_images",
+        },
     }
 
     merged = json.loads(json.dumps(raw))

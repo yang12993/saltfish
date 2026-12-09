@@ -64,6 +64,63 @@ _UNAVAILABLE_DOM_SUBSTRINGS = (
 )
 
 
+_PICKUP_ONLY_MARKERS = (
+    "仅限自提",
+    "仅自提",
+    "只自提",
+    "限自提",
+    "只出自提",
+    "仅出自提",
+    "仅支持自提",
+    "只支持自提",
+    "仅限面交",
+    "仅面交",
+    "只面交",
+    "仅支持面交",
+    "只支持面交",
+    "不支持邮寄",
+    "不支持快递",
+    "仅限当面交易",
+)
+
+
+def _detect_structured_pickup_only(
+    *nodes: Any,
+    tags: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Detect explicit pickup-only / no-shipping flags in Goofish MTOP payloads."""
+    for tag in tags or []:
+        t = str(tag or "").strip()
+        for marker in _PICKUP_ONLY_MARKERS:
+            if marker in t:
+                return True, f"tag:{t}"
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for bool_key in ("onlySelfPickup", "selfPickupOnly", "pickupOnly", "onlyFaceToFace"):
+            val = node.get(bool_key)
+            if val is True or (isinstance(val, str) and val.strip().lower() in ("true", "1", "yes")):
+                return True, f"field:{bool_key}"
+        for mail_key in ("supportMail", "supportExpress", "canMail", "canExpress", "canPost"):
+            if node.get(mail_key) is False:
+                return True, f"field:{mail_key}=false"
+        for text_key in ("deliveryType", "tradeType", "postInfo", "logisticsInfo", "tradeMode", "pickupDesc"):
+            raw = node.get(text_key)
+            if raw is None:
+                continue
+            raw_str = str(raw)
+            for marker in _PICKUP_ONLY_MARKERS:
+                if marker in raw_str:
+                    return True, f"{text_key}:{marker}"
+        for list_key in ("serviceTags", "tradeTags", "postTags", "logisticsTags"):
+            for tag_text in _extract_tags(node.get(list_key)):
+                for marker in _PICKUP_ONLY_MARKERS:
+                    if marker in tag_text:
+                        return True, f"{list_key}:{tag_text}"
+    return False, ""
+
+
 def evaluate_item_availability(
     *,
     item_status: Any = None,
@@ -339,6 +396,11 @@ def _normalize_search_card(entry: dict[str, Any]) -> dict[str, Any] | None:
         item_status_str=status_str,
         tags=dedup_tags,
     )
+    pickup_only_flag, pickup_only_reason = _detect_structured_pickup_only(
+        candidate,
+        data_node,
+        tags=dedup_tags,
+    )
 
     return {
         "item_id": item_id_str,
@@ -358,6 +420,8 @@ def _normalize_search_card(entry: dict[str, Any]) -> dict[str, Any] | None:
         "item_status_str": status_str,
         "is_available": is_available,
         "unavailable_reason": "" if is_available else unavail_reason,
+        "pickup_only_flag": pickup_only_flag,
+        "pickup_only_reason": pickup_only_reason,
     }
 
 
@@ -506,6 +570,14 @@ def extract_detail_info(payload: dict[str, Any], fallback_item: dict[str, Any]) 
         item_status_str=status_str,
         ret_codes=ret_codes,
     )
+    pickup_only_flag, pickup_only_reason = _detect_structured_pickup_only(
+        item_do,
+        data,
+        tags=seller_tags,
+    )
+    if merged.get("pickup_only_flag") and not pickup_only_flag:
+        pickup_only_flag = True
+        pickup_only_reason = str(merged.get("pickup_only_reason") or "")
 
     merged.update(
         {
@@ -527,6 +599,8 @@ def extract_detail_info(payload: dict[str, Any], fallback_item: dict[str, Any]) 
             "item_status_str": status_str,
             "is_available": is_available,
             "unavailable_reason": "" if is_available else unavail_reason,
+            "pickup_only_flag": pickup_only_flag,
+            "pickup_only_reason": pickup_only_reason,
         }
     )
     return merged
